@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
+import { Writable } from "node:stream";
 import { parseArgs } from "node:util";
 
 import {
@@ -41,44 +42,36 @@ const promptLine = async (question: string): Promise<string> => {
   }
 };
 
+const createSilentWritable = (): Writable =>
+  new Writable({
+    write(_chunk, _encoding, done) {
+      done();
+    },
+  });
+
 const promptHiddenLine = async (question: string): Promise<string> => {
   const { stdin, stderr } = process;
-  if (!stdin.isTTY || typeof stdin.setRawMode !== "function") {
+  if (!stdin.isTTY) {
     return await promptLine(question);
   }
-  const wasRaw = stdin.isRaw;
-  let value = "";
-  stderr.write(question);
-  stdin.setRawMode(true);
-  stdin.resume();
+  const rl = createInterface({
+    input: stdin,
+    output: createSilentWritable(),
+    terminal: true,
+  });
   try {
-    for await (const rawChunk of stdin) {
-      const str = Buffer.isBuffer(rawChunk)
-        ? rawChunk.toString("utf-8")
-        : String(rawChunk);
-      for (const ch of str) {
-        if (ch === "\r" || ch === "\n") {
-          stderr.write("\n");
-          return value.trim();
-        }
-        if (ch === "\u0003") {
-          stderr.write("\n");
-          throw createConfigError("Aborted.");
-        }
-        if (ch === "\u007F" || ch === "\b") {
-          value = value.slice(0, -1);
-          continue;
-        }
-        value += ch;
-      }
-    }
+    stderr.write(question);
+    const answer = await rl.question("");
     stderr.write("\n");
-    return value.trim();
-  } finally {
-    if (stdin.isTTY) {
-      stdin.setRawMode(wasRaw);
+    return answer.trim();
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      stderr.write("\n");
+      throw createConfigError("Aborted.", { cause: error });
     }
-    stdin.pause();
+    throw error;
+  } finally {
+    rl.close();
   }
 };
 
