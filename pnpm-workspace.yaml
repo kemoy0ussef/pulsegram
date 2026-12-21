@@ -1,0 +1,8 @@
+permissions:
+  tsdown:
+    skills: true
+  ultracite:
+    skills: true
+skills:
+  dirs:
+    - .agents/skills

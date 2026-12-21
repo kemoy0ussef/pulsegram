@@ -1,0 +1,265 @@
+# pulsegram
+
+Unified Telegram notification, interactive prompt, and two-way relay toolkit for Node.js (`>=22.13.0`). Exposes a **TypeScript SDK**, a **CLI**, and a **stdio MCP server** backed by a single local (or remote) **Hub Daemon**.
+
+## Why the Hub Daemon?
+
+Telegram's Bot API allows only **one** active `getUpdates` long-poller per bot token—running two scripts or a script plus an MCP server directly causes `409 Conflict` errors.
+
+`pulsegram` solves this with a lightweight localhost HTTP Hub Daemon (`127.0.0.1:47821`):
+
+- **Single poller, many clients:** Unlimited concurrent scripts, CLI commands, and MCP sessions share one Telegram poller with zero `409 Conflict`.
+- **SQLite WAL persistence (`node:sqlite`):** Messages, pending prompts, button state, dedupe cooldowns, and mute windows survive restarts with zero native C++ build dependencies.
+- **Auto-spawn + direct fallback:** Local SDK/CLI calls auto-spawn the hub daemon on demand. If the hub is unavailable, one-way `send` / `sendFile` / `edit` / `delete` can fall back directly to the Telegram Bot API.
+- **Cross-platform:** Runs cleanly on Windows and Linux (local desktop or 24/7 headless server).
+
+---
+
+## Quick Start (Zero Clone via `npx`)
+
+Requires **Node.js `>=22.13.0`**. Create a bot with `@BotFather` first, then run:
+
+```bash
+# 1. Interactive setup: validates token and sets a registration password
+npx -y pulsegram init
+
+# 2. Verify environment, SQLite, bot token, password, receivers, and hub health
+npx -y pulsegram doctor
+
+# 3. Start the hub daemon and have receivers send /start (+ password) to your bot
+npx -y pulsegram daemon start
+
+# 4. List registered receivers and send your first alert
+npx -y pulsegram receivers list
+npx -y pulsegram send "Backup completed" --to @alice --level success --title "Nightly Job"
+```
+
+You can also run directly from GitHub (`npx -y github:kemoy0ussef/pulsegram ...`) or install globally for faster startup:
+
+```bash
+npm install -g pulsegram
+```
+
+> **24/7 daemon note:** `npx` runs binaries from an ephemeral `_npx` cache directory that npm may prune later. For long-running background/24-7 hub daemons (e.g., under `systemd`, `pm2`, or Task Scheduler), install `pulsegram` globally or in a pinned project directory and run `pulsegram daemon start --foreground`.
+
+---
+
+## TypeScript SDK
+
+```bash
+pnpm add pulsegram
+# or: npm install pulsegram
+```
+
+### Client & Top-Level Helpers
+
+Use `createClient()` for explicit configuration or the top-level helpers (`configureDefaultClient`, `notify`, `send`, `sendFile`, `ask`, `waitForReply`, `getReplies`, `getMessages`, `editMessage`, `deleteMessage`, `listPrompts`, `cancelPrompt`, `cancelAllPrompts`, `downloadFile`, `getStatus`):
+
+```ts
+import { createClient } from "pulsegram";
+
+const pg = createClient({
+  defaultSource: "deploy-watcher",
+  // Optional overrides (otherwise read from env / <dataDir>/config.json):
+  // botToken: process.env.PULSEGRAM_BOT_TOKEN,
+  // registrationPassword: process.env.PULSEGRAM_REGISTER_PASSWORD,
+  // mode: "auto", // "auto" | "hub" | "direct"
+});
+
+// Structured alert to one registered receiver (or use pg.broadcast for many / all)
+const handle = await pg.notify({
+  to: "@alice",
+  level: "warn",
+  title: "Disk Usage High",
+  text: "Root volume crossed 85%.",
+  fields: { host: "prod-1", mount: "/" },
+  dedupeKey: "disk-prod-1",
+  cooldownMs: 300_000,
+});
+
+await handle.edit("Disk usage recovered to 62%.");
+await pg.sendFile("./logs/report.txt", {
+  to: "@alice",
+  caption: "Full disk breakdown",
+});
+
+// Real-time SSE stream
+const unsubscribe = pg.subscribe({
+  onMessageReceived: (msg) => console.error("Owner said:", msg.text),
+  onPromptUpdated: (prompt) =>
+    console.error("Prompt:", prompt.shortId, prompt.status),
+});
+// later: unsubscribe();
+```
+
+### Workflow 1: Blocking Interactive Prompt (`ask`)
+
+Send a question with inline buttons and/or text/regex matchers, wake up immediately on reply, or handle timeout cleanly:
+
+```ts
+import { createClient } from "pulsegram";
+
+const pg = createClient({ defaultSource: "release-bot" });
+
+const res = await pg.ask("Deploy v2.4.0 to production?", {
+  to: "@alice",
+  buttons: [
+    { label: "Approve", value: "approve" },
+    { label: "Rollback", value: "rollback" },
+  ],
+  match: /^(approve|rollback)$/iu,
+  onMismatch: "reprompt", // "resolve" (default) | "reprompt"
+  maxReprompts: 2,
+  timeoutMs: 120_000,
+});
+
+if (res.status === "answered" && res.matched && res.value === "approve") {
+  console.log("Approved via", res.source);
+} else if (res.status === "timed_out") {
+  console.log("No response in time; skipping deploy.");
+} else {
+  console.log("Aborted:", res.status, res.value);
+}
+```
+
+### Workflow 2: Deferred Check (`send` + `waitForReply` / `getReplies`)
+
+Send a message, continue doing work, and check later for a reply:
+
+```ts
+import { createClient } from "pulsegram";
+
+const pg = createClient({ defaultSource: "health-monitor" });
+
+const msg = await pg.send(
+  "Queue depth spiked to 1,200. Reply 'drain' to flush workers.",
+  { to: "@alice" }
+);
+
+// Continue other monitoring work...
+await new Promise((r) => setTimeout(r, 10_000));
+
+// Check already-arrived replies immediately, or wait briefly for one
+const existing = await msg.getReplies();
+if (existing.length > 0) {
+  console.log("Owner already replied:", existing[0]?.text);
+} else {
+  const reply = await msg.waitForReply({ timeoutMs: 20_000, match: "drain" });
+  if (reply.status === "answered" && reply.matched) {
+    console.log("Draining workers now.");
+  }
+}
+```
+
+---
+
+## CLI Reference
+
+```text
+pulsegram <command> [options]
+```
+
+| Command | Description | Key Options |
+| --- | --- | --- |
+| `init` | Configure bot token & self-registration password | `--token`, `--password`, `--port`, `--force` |
+| `send [text]` | Send text, stdin, file/photo, or button prompt to receiver(s) | `--to <id\|@user>` (repeatable), `--all`, `--stdin`, `--title`, `--level`, `--source`, `--field k=v`, `--file`, `--photo`, `--caption`, `--buttons "Yes=yes\|No=no"`, `--ttl`, `--dedupe-key`, `--cooldown`, `--oversize chunk\|document`, `--silent`, `--force`, `--reply-to` |
+| `ask <question>` | Ask a registered receiver and block until reply/timeout | `--to <id\|@user>` (required), `--buttons`, `--match`, `--regex`, `--case-sensitive`, `--on-mismatch resolve\|reprompt`, `--max-reprompts`, `--timeout`, `--ttl`, `--no-unreplied`, `--source`, `--silent` |
+| `wait <id>` | Wait for reply to a prompt ID/shortId or numeric Telegram message ID | `--to <id\|@user>`, `--timeout`, `--match`, `--regex`, `--case-sensitive`, `--no-unreplied` |
+| `messages` | List recent messages | `--to <id\|@user>`, `--direction inbound\|outbound\|all`, `--limit`, `--since <duration>` |
+| `edit <msgId> <text>` | Edit a sent Telegram message | `--to <id\|@user>` (required), `--plain` |
+| `delete <msgId>` | Delete a sent Telegram message | `--to <id\|@user>` (required) |
+| `cancel <id\|all>` | Cancel a pending prompt or `all` | `--to <id\|@user>` (with `all`) |
+| `receivers <action>` | Manage registered receivers (`list`, `remove <id\|@user>`) | — |
+| `daemon <action>` | Manage hub daemon (`start`, `stop`, `status`, `restart`) | `--foreground` (with `start`) |
+| `mcp` | Start the stdio MCP server (strictly JSON-RPC on stdout) | Global flags |
+| `doctor` | Check Node version, `node:sqlite`, config, Telegram API, receivers, and hub | Global flags |
+
+**Global flags:** `--json`, `--data-dir <path>`, `--hub-url <url>`, `--hub-port <port>`, `--mode auto|hub|direct`, `--no-spawn`, `--no-fallback`, `-h/--help`, `-v/--version`.
+
+### Exit Codes
+
+| Code | Meaning                                                         |
+| ---- | --------------------------------------------------------------- |
+| `0`  | Success (or `ask`/`wait` received a matching reply)             |
+| `1`  | Error (config, validation, Telegram API, or unhealthy `doctor`) |
+| `2`  | Timeout waiting for reply                                       |
+| `3`  | Reply received, but did not match `--match` / `--regex`         |
+| `4`  | Prompt cancelled (including `Ctrl+C` / `SIGINT` / `SIGTERM`)    |
+
+---
+
+## MCP Server Setup (`supergateway` for ChatGPT & Gemini)
+
+Expose the stdio MCP server over Streamable HTTP / SSE via `supergateway`:
+
+```bash
+# Zero-clone via npx
+npx -y supergateway --stdio "npx -y pulsegram mcp" --port 8123
+
+# Or using a global install / pinned local build
+npx -y supergateway --stdio "pulsegram mcp" --port 8123
+```
+
+### MCP Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `list_receivers` | List registered Telegram receivers (IDs, usernames, names, mute status) |
+| `send_message` | Send a notification/alert to `to` (or broadcast with `all: true`); optional `buttons` creates a trackable prompt |
+| `ask_user` | Ask a registered receiver (`to`) a question with optional `options` buttons; waits up to `timeoutSeconds` (default `30`, max `50`) while keeping the prompt open on Telegram for `promptTtlSeconds` (default `900`) |
+| `wait_for_reply` | Continue waiting on an open `promptId` or a sent `telegramMessageId` (with optional `to`) |
+| `list_pending_prompts` | List open pending prompts, optionally filtered by `to` |
+| `cancel_prompt` | Cancel a prompt by `promptId`/`shortId`, or `"all"` (optionally scoped to `to`) |
+| `get_recent_messages` | Read recent inbound/outbound messages, optionally filtered by `to` |
+| `get_status` | Hub daemon health, polling status, registered receiver count, and pending prompt count (no secrets) |
+
+> **Decoupled wait vs. prompt TTL:** MCP clients often enforce ~60s tool timeouts. `ask_user` caps `timeoutSeconds` at `50s` while keeping `promptTtlSeconds` at `900s` (15 minutes) by default. If the owner hasn't tapped a button yet, `ask_user` returns `status: "timed_out"` with a hint to call `wait_for_reply`—the buttons remain live on Telegram until the TTL expires.
+
+---
+
+## Receiver Telegram Slash Commands
+
+Send these directly to your bot in Telegram:
+
+- `/start [password]` — Register as a receiver (if unregistered, prompts for password when omitted)
+- `/ping` — Quick liveness check (`pong`) with your pending prompts and mute state
+- `/status` — Uptime, polling state, your pending prompt count, and mute status
+- `/pending` — List your open prompts with short IDs
+- `/cancel <shortId|all>` — Cancel one of your pending prompts or all of yours
+- `/mute <duration>` — Mute your non-critical alerts (e.g. `/mute 30m`, `/mute 2h`)
+- `/unmute` — Clear your active mute window
+- `/history [n]` — Show your recent messages
+- `/leave` — Unregister your account and cancel your pending prompts
+- `/help` — Command summary
+
+---
+
+## Configuration & Security
+
+**Precedence (highest to lowest):**
+
+1. Explicit SDK options / CLI flags
+2. Environment variables
+3. `.env` file (opt-in via `loadDotEnv: true` in SDK)
+4. `<dataDir>/config.json` (written by `pulsegram init` with `0600` permissions on POSIX)
+5. Defaults
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `PULSEGRAM_BOT_TOKEN` | Telegram Bot API token from `@BotFather` | — |
+| `PULSEGRAM_REGISTER_PASSWORD` | Plaintext override for bot self-registration password (`init` stores an scrypt hash in `config.json`) | — |
+| `PULSEGRAM_DATA_DIR` | Directory for `config.json`, `pulsegram.sqlite`, `hub.secret`, PID/lock | OS user data dir |
+| `PULSEGRAM_HUB_HOST` | Hub bind host | `127.0.0.1` |
+| `PULSEGRAM_HUB_PORT` | Hub bind port | `47821` |
+| `PULSEGRAM_HUB_URL` | Full hub URL (set this to point clients at a remote hub) | `http://127.0.0.1:47821` |
+| `PULSEGRAM_HUB_SECRET` | Bearer token for hub API (auto-generated in `<dataDir>/hub.secret` for local hub) | Auto-generated |
+| `PULSEGRAM_API_BASE_URL` | Telegram Bot API base URL override | `https://api.telegram.org` |
+
+**Security model:**
+
+- **Password-protected self-registration:** Unregistered private chats can only send `/start` and supply the registration password (verified in constant time with salted `scrypt` hashes, rate-limited with lockout after 5 failed attempts, and password messages are deleted on Telegram best-effort).
+- **Registered-only outbound delivery:** Every CLI, SDK, Hub HTTP, MCP, and local direct-mode send/ask requires an explicit registered target (`--to` or `--all`); unregistered IDs are rejected with `AUTH_ERROR`.
+- **Per-receiver isolation:** Prompts, callbacks, history, `/mute`, and dedupe cooldowns are strictly isolated by `chat_id`.
+- **Authenticated local API:** Every hub endpoint except `GET /v1/health` requires `Authorization: Bearer <hubSecret>`.
+- **Local-only path uploads:** Server-side `filePath` JSON uploads are permitted only on local loopback hubs; remote hubs require `multipart/form-data`.
+- **Secret redaction:** Bot tokens, registration passwords, and hub secrets are stripped from logs, CLI errors, `doctor` output, and MCP error payloads.

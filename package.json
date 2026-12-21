@@ -1,0 +1,67 @@
+{
+  "name": "pulsegram",
+  "version": "0.1.0",
+  "description": "Unified Telegram notification, interactive prompt, and two-way relay toolkit (SDK, CLI, and MCP server)",
+  "keywords": [
+    "alerts",
+    "cli",
+    "interactive-prompts",
+    "mcp",
+    "model-context-protocol",
+    "notifications",
+    "sdk",
+    "telegram",
+    "telegram-bot"
+  ],
+  "homepage": "https://github.com/kemoy0ussef/pulsegram#readme",
+  "bugs": {
+    "url": "https://github.com/kemoy0ussef/pulsegram/issues"
+  },
+  "license": "MIT",
+  "author": "kemoy0ussef <ky598002@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kemoy0ussef/pulsegram.git"
+  },
+  "bin": {
+    "pulsegram": "./dist/cli.mjs"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.mts",
+      "import": "./dist/index.mjs"
+    }
+  },
+  "scripts": {
+    "build": "tsdown",
+    "prepare": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "ultracite check",
+    "fix": "ultracite fix"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "oxfmt": "^0.83.0",
+    "oxlint": "^1.98.0",
+    "oxlint-tsgolint": "^7.1.2000",
+    "tsdown": "^0.23.11",
+    "typescript": "^7.1.2",
+    "ultracite": "^8.4.0",
+    "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}
