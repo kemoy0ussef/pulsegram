@@ -4,9 +4,12 @@ import { PulsegramError } from "../../src/core/errors.js";
 import {
   buildInlineKeyboard,
   decodeCallbackData,
+  decodeCommandCallback,
   encodeCallbackData,
+  encodeCommandCallback,
   TELEGRAM_MAX_CALLBACK_BYTES,
 } from "../../src/telegram/callback.js";
+import type { CommandCallbackAction } from "../../src/telegram/callback.js";
 
 describe("callback_data codec", () => {
   it("encodes and decodes compact callback payloads <= 64 bytes", () => {
@@ -51,5 +54,40 @@ describe("callback_data codec", () => {
     expect(markup.inline_keyboard[1]).toEqual([
       { text: "Defer", callback_data: "pg:p9x8A1:2" },
     ]);
+  });
+
+  it("encodes and decodes pgcmd command callbacks without colliding with pg prompt callbacks", () => {
+    const actions: CommandCallbackAction[] = [
+      { kind: "status" },
+      { kind: "pending" },
+      { kind: "cancel", shortId: "p9x8A1" },
+      { kind: "cancel_all" },
+      { kind: "mute", duration: "30m" },
+      { kind: "unmute" },
+      { kind: "history", count: 10 },
+      { kind: "leave_yes" },
+      { kind: "leave_cancel" },
+    ];
+
+    for (const action of actions) {
+      const encoded = encodeCommandCallback(action);
+      expect(encoded.startsWith("pgcmd:")).toBe(true);
+      expect(Buffer.byteLength(encoded, "utf-8")).toBeLessThanOrEqual(
+        TELEGRAM_MAX_CALLBACK_BYTES
+      );
+      expect(decodeCommandCallback(encoded)).toEqual(action);
+      expect(decodeCallbackData(encoded)).toBeNull();
+    }
+
+    expect(decodeCommandCallback("pg:abc123XY:0")).toBeNull();
+    expect(decodeCommandCallback("pgcmd:unknown")).toBeNull();
+    expect(decodeCommandCallback("pgcmd:history:99")).toBeNull();
+    expect(decodeCommandCallback("pgcmd:mute:forever")).toBeNull();
+    expect(() =>
+      encodeCommandCallback({ kind: "cancel", shortId: "bad:id" })
+    ).toThrow(PulsegramError);
+    expect(() =>
+      encodeCommandCallback({ kind: "mute", duration: "bad" })
+    ).toThrow(PulsegramError);
   });
 });

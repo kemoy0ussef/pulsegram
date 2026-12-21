@@ -18,6 +18,9 @@ import type { MockTelegramServer } from "../helpers/mock-telegram.js";
 import { createTempWorkspace } from "../helpers/test-env.js";
 import type { TempWorkspace } from "../helpers/test-env.js";
 
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 const OWNER_ID = 42_000;
 const SECOND_ID = 42_001;
 const REG_PASSWORD = "test-reg-password-123";
@@ -1288,5 +1291,163 @@ describe("Hub Daemon integration", () => {
     });
     expect(delReceiverRes.status).toBe(200);
     expect(daemon.repos.countReceivers()).toBe(0);
+  });
+
+  it("sets /start-only Telegram command menu, shows persistent reply keyboard, and handles inline sub-menus safely", async () => {
+    const { daemon } = await startTestDaemon();
+
+    await waitForCondition(
+      () =>
+        mockServer.calls.some((c) => {
+          if (c.method !== "setMyCommands") {
+            return false;
+          }
+          const scope = c.body?.scope;
+          const commands = c.body?.commands;
+          if (!isPlainRecord(scope) || scope.type !== "default") {
+            return false;
+          }
+          if (!Array.isArray(commands) || commands.length !== 1) {
+            return false;
+          }
+          const first: unknown = commands[0];
+          return isPlainRecord(first) && first.command === "start";
+        }) && mockServer.calls.some((c) => c.method === "setChatMenuButton")
+    );
+
+    const pushMessage = async (updateId: number, text: string) => {
+      mockServer.pushUpdate({
+        update_id: updateId,
+        message: {
+          message_id: updateId,
+          date: 1_700_000_100,
+          chat: { id: OWNER_ID, type: "private" },
+          from: { id: OWNER_ID, is_bot: false, first_name: "Alice" },
+          text,
+        },
+      });
+      await waitForCondition(() => daemon.repos.getLastUpdateId() === updateId);
+    };
+
+    const pushCallback = async (
+      updateId: number,
+      data: string,
+      fromId = OWNER_ID
+    ) => {
+      mockServer.pushUpdate({
+        update_id: updateId,
+        callback_query: {
+          id: `cb_${String(updateId)}`,
+          from: { id: fromId, is_bot: false, first_name: "User" },
+          data,
+          message: {
+            message_id: 500,
+            date: 1_700_000_100,
+            chat: { id: fromId, type: "private" },
+          },
+        },
+      });
+      await waitForCondition(() => daemon.repos.getLastUpdateId() === updateId);
+    };
+
+    // /menu sends persistent 2-column ReplyKeyboardMarkup
+    await pushMessage(9001, "/menu");
+    await waitForCondition(() =>
+      mockServer.calls.some((c) => {
+        if (c.method !== "sendMessage") {
+          return false;
+        }
+        const markup = c.body?.reply_markup;
+        return isPlainRecord(markup) && Array.isArray(markup.keyboard);
+      })
+    );
+
+    // Create a pending unreplied prompt, then tap "📊 Status" -> must NOT answer the prompt
+    const openPrompt = await postAndRead(
+      daemon,
+      "/v1/prompts",
+      { to: OWNER_ID, text: "Reply with your decision" },
+      CreatePromptResponseSchema
+    );
+    await pushMessage(9002, "📊 Status");
+    expect(daemon.repos.getPromptById(openPrompt.promptId)?.status).toBe(
+      "pending"
+    );
+    await waitForCondition(() =>
+      mockServer.calls.some(
+        (c) =>
+          c.method === "sendMessage" &&
+          typeof c.body?.text === "string" &&
+          c.body.text.includes("Pong!")
+      )
+    );
+
+    // Tapping "🔕 Mute" opens duration picker; pgcmd:mute:30m sets mute; pgcmd:unmute clears it
+    await pushMessage(9003, "🔕 Mute");
+    await waitForCondition(() =>
+      mockServer.calls.some(
+        (c) =>
+          c.method === "sendMessage" &&
+          typeof c.body?.text === "string" &&
+          c.body.text.includes("Choose how long to mute")
+      )
+    );
+    await pushCallback(9004, "pgcmd:mute:30m");
+    expect(daemon.repos.getReceiverMutedUntil(OWNER_ID)).not.toBeNull();
+    await pushCallback(9005, "pgcmd:unmute");
+    expect(daemon.repos.getReceiverMutedUntil(OWNER_ID)).toBeNull();
+
+    // Unregistered user tapping pgcmd:status is dropped
+    const callsBeforeUnauth = mockServer.calls.filter(
+      (c) => c.method === "answerCallbackQuery"
+    ).length;
+    await pushCallback(9006, "pgcmd:status", 777_777);
+    expect(
+      mockServer.calls.filter((c) => c.method === "answerCallbackQuery").length
+    ).toBe(callsBeforeUnauth);
+
+    // Cancel prompt via pgcmd:cancel:<shortId>
+    await pushCallback(9007, `pgcmd:cancel:${openPrompt.shortId}`);
+    expect(daemon.repos.getPromptById(openPrompt.promptId)?.status).toBe(
+      "cancelled"
+    );
+
+    // History callback works
+    await pushCallback(9008, "pgcmd:history:10");
+    await waitForCondition(() =>
+      mockServer.calls.some(
+        (c) =>
+          c.method === "editMessageText" &&
+          typeof c.body?.text === "string" &&
+          (c.body.text.includes("No message history yet.") ||
+            c.body.text.includes("Recent History"))
+      )
+    );
+
+    // Tapping "🚪 Leave" shows confirmation; leave_cancel keeps receiver registered
+    await pushMessage(9009, "🚪 Leave");
+    await waitForCondition(() =>
+      mockServer.calls.some(
+        (c) =>
+          c.method === "sendMessage" &&
+          typeof c.body?.text === "string" &&
+          c.body.text.includes("Leave Pulsegram?")
+      )
+    );
+    await pushCallback(9010, "pgcmd:leave_cancel");
+    expect(daemon.repos.isReceiverRegistered(OWNER_ID)).toBe(true);
+
+    // leave_yes removes receiver and removes reply keyboard
+    await pushCallback(9011, "pgcmd:leave_yes");
+    expect(daemon.repos.isReceiverRegistered(OWNER_ID)).toBe(false);
+    await waitForCondition(() =>
+      mockServer.calls.some((c) => {
+        if (c.method !== "sendMessage") {
+          return false;
+        }
+        const markup = c.body?.reply_markup;
+        return isPlainRecord(markup) && markup.remove_keyboard === true;
+      })
+    );
   });
 });

@@ -37,6 +37,7 @@ import {
   TelegramClient,
 } from "../telegram/client.js";
 import type { TelegramUploadInput } from "../telegram/client.js";
+import { syncDefaultBotCommands } from "./commands.js";
 import { createHubEventBus } from "./events.js";
 import type { HubEventBus, HubStatusSnapshot } from "./events.js";
 import {
@@ -1770,6 +1771,7 @@ export const startHubDaemon = async (
   writeDaemonPid(config.dataDir, process.pid);
   sweeper.start();
   if (options.startPoller !== false) {
+    void syncDefaultBotCommands(telegram, logger);
     poller.start();
   }
 

@@ -15,7 +15,10 @@ import type {
   ResolvedPulsegramConfig,
 } from "../core/types.js";
 import type { PulsegramRepositories } from "../db/repositories.js";
-import { decodeCallbackData } from "../telegram/callback.js";
+import {
+  decodeCallbackData,
+  decodeCommandCallback,
+} from "../telegram/callback.js";
 import type { TelegramClient } from "../telegram/client.js";
 import { TelegramApiError } from "../telegram/errors.js";
 import type {
@@ -25,8 +28,11 @@ import type {
 } from "../telegram/types.js";
 import {
   buildHelpHtml,
+  buildMainReplyKeyboard,
+  handleCommandCallback,
   handleOwnerCommand,
   isKnownOwnerCommand,
+  resolveCommandFromText,
 } from "./commands.js";
 import type { HubEventBus } from "./events.js";
 
@@ -280,6 +286,7 @@ export const createUpdateRouter = (
       text: `You are now registered! Your user ID is <code>${String(receiver.userId)}</code>.\n\n${buildHelpHtml()}`,
       isPreformattedHtml: true,
       parseMode: "HTML",
+      replyMarkup: buildMainReplyKeyboard(),
     });
   };
 
@@ -349,6 +356,25 @@ export const createUpdateRouter = (
       logger.warn("Dropped unauthorized callback_query", {
         fromId: callbackQuery.from.id,
         chatId: callbackQuery.message?.chat.id ?? null,
+      });
+      return;
+    }
+
+    const commandAction =
+      callbackQuery.data === undefined
+        ? null
+        : decodeCommandCallback(callbackQuery.data);
+    if (commandAction !== null) {
+      await handleCommandCallback(commandAction, callbackQuery, {
+        chatId: callbackQuery.from.id,
+        startedAtMs,
+        repos,
+        telegram,
+        events,
+        logger,
+        markPromptCancelledOnTelegram: async (prompt) => {
+          await markPromptClosedOnTelegram(prompt, "<b>Cancelled</b>");
+        },
       });
       return;
     }
@@ -484,8 +510,12 @@ export const createUpdateRouter = (
     msg: TelegramMessage,
     text: string
   ): boolean => {
-    if (!text.trim().startsWith("/")) {
+    const resolved = resolveCommandFromText(text);
+    if (resolved === null) {
       return false;
+    }
+    if (resolved.fromButton) {
+      return true;
     }
     const replyToId = msg.reply_to_message?.message_id ?? null;
     const isExplicitReplyToPendingPrompt =

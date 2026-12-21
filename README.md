@@ -217,20 +217,26 @@ npx -y supergateway --stdio "pulsegram mcp" --port 8123
 
 ---
 
-## Receiver Telegram Slash Commands
+## Receiver Telegram Menu & Slash Commands
 
-Send these directly to your bot in Telegram:
+After registering, receivers get:
 
-- `/start [password]` — Register as a receiver (if unregistered, prompts for password when omitted)
-- `/ping` — Quick liveness check (`pong`) with your pending prompts and mute state
-- `/status` — Uptime, polling state, your pending prompt count, and mute status
-- `/pending` — List your open prompts with short IDs
+- **Persistent 2-column Reply Keyboard** (`📊 Status`, `📋 Pending`, `🔕 Mute`, `🔔 Unmute`, `🕘 History`, `🚪 Leave`) as the primary interface — collapsible anytime via Telegram's `⊞` icon. Tapping any button never accidentally answers a pending prompt.
+- **Native `≡ Menu` button** (bottom-left of Telegram's input bar) containing `/start` to register or reopen the button menu.
+- **Inline sub-menus** for mute durations (`15m`–`24h`), quick prompt cancellation, history counts (`5` / `10` / `20`), and leave confirmation.
+
+You can also send these slash commands directly in Telegram:
+
+- `/start [password]` — Register as a receiver (or reopen the button menu when already registered)
+- `/menu` — Show the main button menu keyboard
+- `/ping` / `/status` — Uptime, polling state, your pending prompt count, and mute status
+- `/pending` — List your open prompts with inline cancel buttons
 - `/cancel <shortId|all>` — Cancel one of your pending prompts or all of yours
-- `/mute <duration>` — Mute your non-critical alerts (e.g. `/mute 30m`, `/mute 2h`)
+- `/mute [duration]` — Open mute duration picker, or mute directly (e.g. `/mute 30m`, `/mute 2h`)
 - `/unmute` — Clear your active mute window
-- `/history [n]` — Show your recent messages
-- `/leave` — Unregister your account and cancel your pending prompts
-- `/help` — Command summary
+- `/history [n]` — Show your recent messages with quick count buttons
+- `/leave` — Unregister your account, cancel pending prompts, and hide the menu keyboard
+- `/help` — Show help & button menu
 
 ---
 

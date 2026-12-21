@@ -88,6 +88,42 @@ export interface InlineKeyboardMarkup {
   readonly inline_keyboard: readonly (readonly InlineKeyboardButton[])[];
 }
 
+export interface KeyboardButton {
+  readonly text: string;
+}
+
+export interface ReplyKeyboardMarkup {
+  readonly keyboard: readonly (readonly KeyboardButton[])[];
+  readonly is_persistent?: boolean | undefined;
+  readonly resize_keyboard?: boolean | undefined;
+  readonly one_time_keyboard?: boolean | undefined;
+  readonly input_field_placeholder?: string | undefined;
+}
+
+export interface ReplyKeyboardRemove {
+  readonly remove_keyboard: true;
+  readonly selective?: boolean | undefined;
+}
+
+export type TelegramReplyMarkup =
+  | InlineKeyboardMarkup
+  | ReplyKeyboardMarkup
+  | ReplyKeyboardRemove;
+
+export interface TelegramBotCommand {
+  readonly command: string;
+  readonly description: string;
+}
+
+export type TelegramBotCommandScope =
+  | { readonly type: "default" }
+  | { readonly type: "all_private_chats" }
+  | { readonly type: "chat"; readonly chat_id: number };
+
+export type TelegramMenuButton =
+  | { readonly type: "commands" }
+  | { readonly type: "default" };
+
 export interface TelegramResponseParameters {
   readonly retry_after?: number | undefined;
   readonly migrate_to_chat_id?: number | undefined;

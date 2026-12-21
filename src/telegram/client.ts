@@ -16,9 +16,13 @@ import { withTelegramRetry } from "./retry.js";
 import type {
   InlineKeyboardMarkup,
   TelegramApiResponse,
+  TelegramBotCommand,
+  TelegramBotCommandScope,
   TelegramFile,
+  TelegramMenuButton,
   TelegramMessage,
   TelegramParseMode,
+  TelegramReplyMarkup,
   TelegramUpdate,
   TelegramUser,
 } from "./types.js";
@@ -56,7 +60,7 @@ export interface SendMessageParams {
   readonly isPreformattedHtml?: boolean | undefined;
   readonly disableNotification?: boolean | undefined;
   readonly replyToMessageId?: number | undefined;
-  readonly replyMarkup?: InlineKeyboardMarkup | undefined;
+  readonly replyMarkup?: TelegramReplyMarkup | undefined;
   readonly oversizeMode?: OversizeMode | undefined;
   readonly oversizeFilename?: string | undefined;
   readonly signal?: AbortSignal | undefined;
@@ -83,6 +87,25 @@ export interface AnswerCallbackQueryParams {
   readonly callbackQueryId: string;
   readonly text?: string | undefined;
   readonly showAlert?: boolean | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface SetMyCommandsParams {
+  readonly commands: readonly TelegramBotCommand[];
+  readonly scope?: TelegramBotCommandScope | undefined;
+  readonly languageCode?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface DeleteMyCommandsParams {
+  readonly scope?: TelegramBotCommandScope | undefined;
+  readonly languageCode?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface SetChatMenuButtonParams {
+  readonly chatId?: number | undefined;
+  readonly menuButton: TelegramMenuButton;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -289,7 +312,11 @@ export class TelegramClient {
         parseMode: null,
         disableNotification: params.disableNotification,
         replyToMessageId: params.replyToMessageId,
-        replyMarkup: params.replyMarkup,
+        replyMarkup:
+          params.replyMarkup !== undefined &&
+          "inline_keyboard" in params.replyMarkup
+            ? params.replyMarkup
+            : undefined,
         signal: params.signal,
       });
       return [docMessage];
@@ -421,6 +448,54 @@ export class TelegramClient {
     );
   }
 
+  async setMyCommands(params: SetMyCommandsParams): Promise<boolean> {
+    const payload: Record<string, unknown> = {
+      commands: params.commands,
+    };
+    if (params.scope !== undefined) {
+      payload.scope = params.scope;
+    }
+    if (params.languageCode !== undefined) {
+      payload.language_code = params.languageCode;
+    }
+    return await this.#callJson<boolean>(
+      "setMyCommands",
+      payload,
+      params.signal
+    );
+  }
+
+  async deleteMyCommands(
+    params: DeleteMyCommandsParams = {}
+  ): Promise<boolean> {
+    const payload: Record<string, unknown> = {};
+    if (params.scope !== undefined) {
+      payload.scope = params.scope;
+    }
+    if (params.languageCode !== undefined) {
+      payload.language_code = params.languageCode;
+    }
+    return await this.#callJson<boolean>(
+      "deleteMyCommands",
+      payload,
+      params.signal
+    );
+  }
+
+  async setChatMenuButton(params: SetChatMenuButtonParams): Promise<boolean> {
+    const payload: Record<string, unknown> = {
+      menu_button: params.menuButton,
+    };
+    if (params.chatId !== undefined) {
+      payload.chat_id = params.chatId;
+    }
+    return await this.#callJson<boolean>(
+      "setChatMenuButton",
+      payload,
+      params.signal
+    );
+  }
+
   async sendPhoto(params: SendMediaParams): Promise<TelegramMessage> {
     return await this.#sendMedia("sendPhoto", "photo", params);
   }
@@ -490,7 +565,7 @@ export class TelegramClient {
     readonly parseMode: TelegramParseMode | null;
     readonly disableNotification?: boolean | undefined;
     readonly replyToMessageId?: number | undefined;
-    readonly replyMarkup?: InlineKeyboardMarkup | undefined;
+    readonly replyMarkup?: TelegramReplyMarkup | undefined;
     readonly signal?: AbortSignal | undefined;
   }): Promise<TelegramMessage> {
     const payload: Record<string, unknown> = {

@@ -88,3 +88,137 @@ export const buildInlineKeyboard = (
 
   return { inline_keyboard: rows };
 };
+
+const COMMAND_CALLBACK_PREFIX = "pgcmd";
+const DURATION_ARG_PATTERN = /^\d+[smhd]$/iu;
+const ALLOWED_HISTORY_COUNTS = new Set([5, 10, 20]);
+
+export type CommandCallbackAction =
+  | { readonly kind: "status" }
+  | { readonly kind: "pending" }
+  | { readonly kind: "cancel"; readonly shortId: string }
+  | { readonly kind: "cancel_all" }
+  | { readonly kind: "mute"; readonly duration: string }
+  | { readonly kind: "unmute" }
+  | { readonly kind: "history"; readonly count: number }
+  | { readonly kind: "leave_yes" }
+  | { readonly kind: "leave_cancel" };
+
+const serializeCommandCallback = (action: CommandCallbackAction): string => {
+  switch (action.kind) {
+    case "status":
+    case "pending":
+    case "cancel_all":
+    case "unmute":
+    case "leave_yes":
+    case "leave_cancel": {
+      return `${COMMAND_CALLBACK_PREFIX}:${action.kind}`;
+    }
+    case "cancel": {
+      if (!SHORT_ID_PATTERN.test(action.shortId)) {
+        throw createValidationError(
+          `Invalid prompt shortId "${action.shortId}" for command callback`
+        );
+      }
+      return `${COMMAND_CALLBACK_PREFIX}:cancel:${action.shortId}`;
+    }
+    case "mute": {
+      if (!DURATION_ARG_PATTERN.test(action.duration)) {
+        throw createValidationError(
+          `Invalid mute duration "${action.duration}" for command callback`
+        );
+      }
+      return `${COMMAND_CALLBACK_PREFIX}:mute:${action.duration.toLowerCase()}`;
+    }
+    case "history": {
+      if (!Number.isSafeInteger(action.count) || action.count <= 0) {
+        throw createValidationError(
+          `Invalid history count ${String(action.count)} for command callback`
+        );
+      }
+      return `${COMMAND_CALLBACK_PREFIX}:history:${String(action.count)}`;
+    }
+    default: {
+      throw createValidationError("Unsupported command callback action");
+    }
+  }
+};
+
+/**
+ * Encodes a bot menu/sub-menu inline button action as `pgcmd:...` guaranteed <= 64 UTF-8 bytes.
+ */
+export const encodeCommandCallback = (
+  action: CommandCallbackAction
+): string => {
+  const encoded = serializeCommandCallback(action);
+  const byteLength = Buffer.byteLength(encoded, "utf-8");
+  if (byteLength > TELEGRAM_MAX_CALLBACK_BYTES) {
+    throw createValidationError(
+      `Encoded command callback_data exceeds Telegram's ${String(TELEGRAM_MAX_CALLBACK_BYTES)}-byte limit (${String(byteLength)} bytes)`
+    );
+  }
+  return encoded;
+};
+
+/**
+ * Decodes a `pgcmd:...` inline button payload, or returns null if unrecognized.
+ */
+export const decodeCommandCallback = (
+  data: string
+): CommandCallbackAction | null => {
+  const parts = data.split(":");
+  if (parts[0] !== COMMAND_CALLBACK_PREFIX) {
+    return null;
+  }
+
+  if (parts.length === 2) {
+    const [, kind] = parts;
+    if (kind === undefined) {
+      return null;
+    }
+    switch (kind) {
+      case "status": {
+        return { kind: "status" };
+      }
+      case "pending": {
+        return { kind: "pending" };
+      }
+      case "cancel_all": {
+        return { kind: "cancel_all" };
+      }
+      case "unmute": {
+        return { kind: "unmute" };
+      }
+      case "leave_yes": {
+        return { kind: "leave_yes" };
+      }
+      case "leave_cancel": {
+        return { kind: "leave_cancel" };
+      }
+      default: {
+        return null;
+      }
+    }
+  }
+
+  if (parts.length === 3) {
+    const [, kind, arg] = parts;
+    if (arg === undefined) {
+      return null;
+    }
+    if (kind === "cancel" && SHORT_ID_PATTERN.test(arg)) {
+      return { kind: "cancel", shortId: arg };
+    }
+    if (kind === "mute" && DURATION_ARG_PATTERN.test(arg)) {
+      return { kind: "mute", duration: arg.toLowerCase() };
+    }
+    if (kind === "history" && DIGITS_PATTERN.test(arg)) {
+      const count = Math.trunc(Number(arg));
+      if (ALLOWED_HISTORY_COUNTS.has(count)) {
+        return { kind: "history", count };
+      }
+    }
+  }
+
+  return null;
+};

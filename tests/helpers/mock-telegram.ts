@@ -232,6 +232,15 @@ export const createMockTelegramServer = async (
     answerCallbackQuery: (_body, res) => {
       sendOk(res, true);
     },
+    setMyCommands: (_body, res) => {
+      sendOk(res, true);
+    },
+    deleteMyCommands: (_body, res) => {
+      sendOk(res, true);
+    },
+    setChatMenuButton: (_body, res) => {
+      sendOk(res, true);
+    },
     getFile: handleGetFile,
   };
 
