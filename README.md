@@ -21,20 +21,20 @@ Requires **Node.js `>=22.13.0`**. Create a bot with `@BotFather` first, then run
 
 ```bash
 # 1. Interactive setup: validates token and sets a registration password
-npx -y pulsegram init
+npx pulsegram init
 
 # 2. Verify environment, SQLite, bot token, password, receivers, and hub health
-npx -y pulsegram doctor
+npx pulsegram doctor
 
 # 3. Start the hub daemon and have receivers send /start (+ password) to your bot
-npx -y pulsegram daemon start
+npx pulsegram daemon start
 
 # 4. List registered receivers and send your first alert
-npx -y pulsegram receivers list
-npx -y pulsegram send "Backup completed" --to @alice --level success --title "Nightly Job"
+npx pulsegram receivers list
+npx pulsegram send "Backup completed" --to @alice --level success --title "Nightly Job"
 ```
 
-You can also run directly from GitHub (`npx -y github:kemoy0ussef/pulsegram ...`) or install globally for faster startup:
+You can also run directly from GitHub (`npx github:kemoy0ussef/pulsegram ...`) or install globally for faster startup:
 
 ```bash
 npm install -g pulsegram
