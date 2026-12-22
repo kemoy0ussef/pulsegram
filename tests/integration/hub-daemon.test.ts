@@ -1450,4 +1450,73 @@ describe("Hub Daemon integration", () => {
       })
     );
   });
+
+  it("refreshes receiver username and profile on inbound callback_query and returns it via GET /v1/receivers", async () => {
+    const { daemon } = await startTestDaemon(undefined, { seedOwner: false });
+    daemon.repos.upsertReceiver({
+      userId: OWNER_ID,
+      username: null,
+      firstName: "Initial",
+      lastName: null,
+    });
+
+    const created = await postAndRead(
+      daemon,
+      "/v1/prompts",
+      {
+        to: OWNER_ID,
+        text: "Confirm handle refresh?",
+        buttons: [{ label: "Confirm", value: "confirm" }],
+        ttlMs: 30_000,
+      },
+      CreatePromptResponseSchema
+    );
+
+    mockServer.pushUpdate({
+      update_id: 9501,
+      callback_query: {
+        id: "cb_profile_refresh",
+        from: {
+          id: OWNER_ID,
+          is_bot: false,
+          username: "updated_handle",
+          first_name: "Updated",
+          last_name: "Name",
+        },
+        data: `pg:${created.shortId}:0`,
+        message: {
+          message_id: created.telegramMessageId,
+          date: 1_700_000_000,
+          chat: { id: OWNER_ID, type: "private" },
+        },
+      },
+    });
+
+    await waitForCondition(
+      () =>
+        daemon.repos.getReceiverById(OWNER_ID)?.username === "updated_handle"
+    );
+
+    const receiversRes = await apiFetch(daemon, "/v1/receivers");
+    expect(receiversRes.status).toBe(200);
+    const body = await readJson(
+      receiversRes,
+      z.object({
+        receivers: z.array(
+          z.object({
+            userId: z.number(),
+            username: z.string().nullable(),
+            firstName: z.string().nullable(),
+            lastName: z.string().nullable(),
+            registeredAt: z.number(),
+            mutedUntil: z.number().nullable(),
+          })
+        ),
+      })
+    );
+    expect(body.receivers).toHaveLength(1);
+    expect(body.receivers[0]?.username).toBe("updated_handle");
+    expect(body.receivers[0]?.firstName).toBe("Updated");
+    expect(body.receivers[0]?.lastName).toBe("Name");
+  });
 });

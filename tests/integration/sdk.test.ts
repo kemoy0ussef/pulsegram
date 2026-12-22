@@ -3,6 +3,7 @@ import path from "node:path";
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
+import { formatReceiversHuman } from "../../src/cli/output.js";
 import { resolveConfig } from "../../src/core/config.js";
 import { PulsegramError } from "../../src/core/errors.js";
 import { createLogger } from "../../src/core/logger.js";
@@ -614,5 +615,65 @@ describe("Pulsegram SDK integration", () => {
 
     const res = await sent.waitForReply({ timeoutMs: 2000, signal: ac.signal });
     expect(res.status).toBe("cancelled");
+  });
+
+  it("allows remote hub clients without botToken and preserves receiver usernames across listReceivers()", async () => {
+    const { daemon } = await setupHubAndClient();
+    const noHandleId = 55_002;
+    daemon.repos.upsertReceiver({
+      userId: noHandleId,
+      username: null,
+      firstName: "NoHandle",
+    });
+
+    const emptyWs = createTempWorkspace("pulsegram-remote-client-");
+    workspaces.push(emptyWs);
+
+    // Constructing a remote hub client without botToken must not throw
+    const remoteExampleClient = createClient({
+      mode: "hub",
+      fallbackToDirect: false,
+      autoSpawnDaemon: false,
+      hubUrl: "https://hub.example.com",
+      hubSecret: "secret",
+      dataDir: emptyWs.dir,
+      logger: createLogger({ level: "silent" }),
+      env: {},
+    });
+    expect(remoteExampleClient).toBeDefined();
+
+    // Tokenless hub-mode client talking to the running hub
+    const tokenlessClient = createClient({
+      mode: "hub",
+      fallbackToDirect: false,
+      autoSpawnDaemon: false,
+      hubUrl: daemon.hubUrl,
+      hubSecret: daemon.hubSecret,
+      dataDir: emptyWs.dir,
+      logger: createLogger({ level: "silent" }),
+      env: {},
+    });
+
+    const status = await tokenlessClient.getStatus();
+    expect(status.ok).toBe(true);
+    expect(status.receiverCount).toBe(3);
+
+    const receivers = await tokenlessClient.listReceivers();
+    expect(receivers).toHaveLength(3);
+    expect(receivers.find((r) => r.userId === OWNER_ID)?.username).toBe(
+      "alice"
+    );
+    expect(receivers.find((r) => r.userId === noHandleId)?.username).toBeNull();
+
+    const human = formatReceiversHuman(receivers);
+    expect(human).toContain(`${String(OWNER_ID)} @alice (Alice)`);
+    expect(human).toContain(`${String(noHandleId)} (no @username) (NoHandle)`);
+
+    const sent = await tokenlessClient.send("Hello from tokenless remote hub", {
+      to: "@alice",
+    });
+    expect(sent.deliveredVia).toBe("hub");
+    expect(sent.chatId).toBe(OWNER_ID);
+    expect(sent.telegramMessageId).toBeGreaterThan(0);
   });
 });

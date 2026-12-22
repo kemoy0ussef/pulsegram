@@ -125,14 +125,17 @@ export const formatReceiversHuman = (
   const now = Date.now();
   return receivers
     .map((r) => {
-      const handle = r.username === null ? "" : ` @${r.username}`;
+      const cleanUsername =
+        r.username === null ? "" : r.username.trim().replace(/^@+/u, "");
+      const handle =
+        cleanUsername.length > 0 ? `@${cleanUsername}` : "(no @username)";
       const name = [r.firstName, r.lastName].filter(Boolean).join(" ");
       const nameTag = name.length > 0 ? ` (${name})` : "";
       const muteTag =
         r.mutedUntil !== null && r.mutedUntil > now
           ? ` [muted until ${new Date(r.mutedUntil).toISOString()}]`
           : "";
-      return `${String(r.userId)}${handle}${nameTag}${muteTag} — registered ${new Date(r.registeredAt).toISOString()}`;
+      return `${String(r.userId)} ${handle}${nameTag}${muteTag} — registered ${new Date(r.registeredAt).toISOString()}`;
     })
     .join("\n");
 };

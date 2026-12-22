@@ -25,6 +25,7 @@ import type {
   TelegramCallbackQuery,
   TelegramMessage,
   TelegramUpdate,
+  TelegramUser,
 } from "../telegram/types.js";
 import {
   buildHelpHtml,
@@ -346,6 +347,36 @@ export const createUpdateRouter = (
     });
   };
 
+  const refreshReceiverProfileIfChanged = (
+    user: TelegramUser | undefined
+  ): void => {
+    if (user === undefined) {
+      return;
+    }
+    const existing = repos.getReceiverById(user.id);
+    if (existing === null) {
+      return;
+    }
+    const nextUsername =
+      user.username === undefined
+        ? null
+        : user.username.trim().replace(/^@+/u, "") || null;
+    const nextFirst = user.first_name;
+    const nextLast = user.last_name ?? null;
+    if (
+      existing.username !== nextUsername ||
+      existing.firstName !== nextFirst ||
+      existing.lastName !== nextLast
+    ) {
+      repos.upsertReceiver({
+        userId: user.id,
+        username: nextUsername,
+        firstName: nextFirst,
+        lastName: nextLast,
+      });
+    }
+  };
+
   const handleCallbackQuery = async (
     callbackQuery: TelegramCallbackQuery
   ): Promise<void> => {
@@ -359,6 +390,8 @@ export const createUpdateRouter = (
       });
       return;
     }
+
+    refreshReceiverProfileIfChanged(callbackQuery.from);
 
     const commandAction =
       callbackQuery.data === undefined
@@ -525,32 +558,6 @@ export const createUpdateRouter = (
     return !isExplicitReplyToPendingPrompt || isKnownOwnerCommand(text);
   };
 
-  const refreshReceiverProfileIfChanged = (msg: TelegramMessage): void => {
-    const user = msg.from;
-    if (user === undefined) {
-      return;
-    }
-    const existing = repos.getReceiverById(user.id);
-    if (existing === null) {
-      return;
-    }
-    const nextUsername = user.username ?? null;
-    const nextFirst = user.first_name;
-    const nextLast = user.last_name ?? null;
-    if (
-      existing.username !== nextUsername ||
-      existing.firstName !== nextFirst ||
-      existing.lastName !== nextLast
-    ) {
-      repos.upsertReceiver({
-        userId: user.id,
-        username: nextUsername,
-        firstName: nextFirst,
-        lastName: nextLast,
-      });
-    }
-  };
-
   const handleInboundMessage = async (msg: TelegramMessage): Promise<void> => {
     if (!isPrivateHumanMessage(msg)) {
       logger.debug("Dropped non-private or bot inbound message", {
@@ -567,7 +574,7 @@ export const createUpdateRouter = (
       return;
     }
 
-    refreshReceiverProfileIfChanged(msg);
+    refreshReceiverProfileIfChanged(msg.from);
 
     const text = msg.text ?? msg.caption ?? "";
     if (shouldInterceptOwnerCommand(msg, text)) {

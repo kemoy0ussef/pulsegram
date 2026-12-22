@@ -4,6 +4,7 @@ import path from "node:path";
 import { resolveConfig } from "../core/config.js";
 import {
   createAuthError,
+  createConfigError,
   createHubUnavailableError,
   createValidationError,
   PulsegramError,
@@ -348,8 +349,13 @@ const runBroadcastSequentially = async (
 export const createClient = (
   clientConfig: PulsegramClientConfig = {}
 ): PulsegramClient => {
-  const config = resolveConfig(clientConfig);
   const mode = clientConfig.mode ?? "auto";
+  const needsTelegramClient =
+    mode === "direct" ||
+    (mode === "auto" && (clientConfig.fallbackToDirect ?? true));
+  const config = resolveConfig(clientConfig, {
+    requireAuth: needsTelegramClient,
+  });
   const autoSpawnDaemon =
     clientConfig.autoSpawnDaemon ?? (config.isLocalHub && mode === "auto");
   const fallbackToDirect = clientConfig.fallbackToDirect ?? mode === "auto";
@@ -357,8 +363,11 @@ export const createClient = (
     clientConfig.cliEntryPath ?? resolveDefaultCliEntryPath();
   const { defaultSource } = clientConfig;
 
-  const initialSecrets: string[] = [config.botToken];
-  if (config.hubSecret !== undefined) {
+  const initialSecrets: string[] = [];
+  if (config.botToken.length > 0) {
+    initialSecrets.push(config.botToken);
+  }
+  if (config.hubSecret !== undefined && config.hubSecret.length > 0) {
     initialSecrets.push(config.hubSecret);
   }
   if (
@@ -372,10 +381,22 @@ export const createClient = (
     createLogger({ scope: "pulsegram", secrets: initialSecrets });
 
   const hub = createHubHttpClient(config);
-  const telegram = new TelegramClient({
-    botToken: config.botToken,
-    apiBaseUrl: config.apiBaseUrl,
-  });
+  let telegramClient: TelegramClient | null = null;
+  const getTelegramClient = (): TelegramClient => {
+    if (telegramClient !== null) {
+      return telegramClient;
+    }
+    if (config.botToken.length === 0) {
+      throw createConfigError(
+        "Missing Telegram bot token. Set PULSEGRAM_BOT_TOKEN, pass botToken, or run `pulsegram init`."
+      );
+    }
+    telegramClient = new TelegramClient({
+      botToken: config.botToken,
+      apiBaseUrl: config.apiBaseUrl,
+    });
+    return telegramClient;
+  };
 
   const ensureHubReady = async (operationName: string): Promise<void> => {
     if (mode === "direct") {
@@ -435,7 +456,7 @@ export const createClient = (
       },
       async () => {
         const receiver = resolveLocalSingleReceiver(config, options.to);
-        await telegram.editMessageText({
+        await getTelegramClient().editMessageText({
           chatId: receiver.userId,
           messageId: telegramMessageId,
           text,
@@ -456,7 +477,10 @@ export const createClient = (
       },
       async () => {
         const receiver = resolveLocalSingleReceiver(config, options.to);
-        await telegram.deleteMessage(receiver.userId, telegramMessageId);
+        await getTelegramClient().deleteMessage(
+          receiver.userId,
+          telegramMessageId
+        );
       }
     );
   };
@@ -635,7 +659,7 @@ export const createClient = (
       async () => {
         const receiver = resolveLocalSingleReceiver(config, mergedOptions.to);
         const tgId = await sendDirectTextChunks(
-          telegram,
+          getTelegramClient(),
           receiver.userId,
           text,
           mergedOptions
@@ -703,6 +727,7 @@ export const createClient = (
           options.to,
           options.all
         );
+        const telegram = getTelegramClient();
         const results = await runBroadcastSequentially(
           receivers,
           async (receiver) =>
@@ -753,6 +778,7 @@ export const createClient = (
       async () => {
         const receiver = resolveLocalSingleReceiver(config, options.to);
         const upload = toTelegramUploadInput(file);
+        const telegram = getTelegramClient();
         const sent =
           kind === "photo"
             ? await telegram.sendPhoto({
@@ -823,6 +849,7 @@ export const createClient = (
           options.all
         );
         const upload = toTelegramUploadInput(file);
+        const telegram = getTelegramClient();
         const results = await runBroadcastSequentially(
           receivers,
           async (receiver) => {

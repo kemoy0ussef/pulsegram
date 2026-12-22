@@ -953,4 +953,94 @@ describe("CLI integration", () => {
     );
     expect(recoveredRaw).toContain("registrationPasswordHash");
   });
+
+  it("runs receivers list and send against a remote hub without PULSEGRAM_BOT_TOKEN and displays @username or (no @username)", async () => {
+    const { daemon } = await setupHubEnv();
+    const noHandleId = 77_002;
+    daemon.repos.upsertReceiver({
+      userId: noHandleId,
+      username: null,
+      firstName: "NoHandle",
+    });
+
+    const emptyWs = createTempWorkspace("pulsegram-cli-remote-");
+    workspaces.push(emptyWs);
+    const remoteEnv: Record<string, string> = {
+      PULSEGRAM_HUB_URL: daemon.hubUrl,
+      PULSEGRAM_HUB_SECRET: daemon.hubSecret,
+      PULSEGRAM_DATA_DIR: path.join(emptyWs.dir, "empty-data"),
+    };
+
+    const humanRes = await runCliProcess(
+      ["receivers", "list", "--mode", "hub", "--no-fallback"],
+      { env: remoteEnv }
+    );
+    expect(humanRes.code).toBe(0);
+    expect(humanRes.stdout).toContain(`${String(OWNER_ID)} @owner (Owner)`);
+    expect(humanRes.stdout).toContain(
+      `${String(noHandleId)} (no @username) (NoHandle)`
+    );
+
+    const jsonRes = await runCliProcess(
+      [
+        "receivers",
+        "list",
+        "--hub-url",
+        daemon.hubUrl,
+        "--mode",
+        "hub",
+        "--no-fallback",
+        "--json",
+      ],
+      {
+        env: {
+          PULSEGRAM_HUB_SECRET: daemon.hubSecret,
+          PULSEGRAM_DATA_DIR: path.join(emptyWs.dir, "empty-data"),
+        },
+      }
+    );
+    expect(jsonRes.code).toBe(0);
+    const parsedList = z
+      .object({
+        count: z.number(),
+        receivers: z.array(
+          z.object({
+            userId: z.number(),
+            username: z.string().nullable(),
+            firstName: z.string().nullable(),
+            lastName: z.string().nullable(),
+            registeredAt: z.number(),
+            mutedUntil: z.number().nullable(),
+          })
+        ),
+      })
+      .parse(JSON.parse(jsonRes.stdout));
+    expect(parsedList.count).toBe(3);
+    expect(
+      parsedList.receivers.find((r) => r.userId === OWNER_ID)?.username
+    ).toBe("owner");
+    expect(
+      parsedList.receivers.find((r) => r.userId === noHandleId)?.username
+    ).toBeNull();
+
+    const sendRes = await runCliProcess(
+      [
+        "send",
+        "Remote hub message without bot token",
+        "--to",
+        "@owner",
+        "--mode",
+        "hub",
+        "--no-fallback",
+        "--json",
+      ],
+      { env: remoteEnv }
+    );
+    expect(sendRes.code).toBe(0);
+    const sent = z
+      .object({ deliveredVia: z.string(), chatId: z.number() })
+      .parse(JSON.parse(sendRes.stdout));
+    expect(sent.deliveredVia).toBe("hub");
+    expect(sent.chatId).toBe(OWNER_ID);
+  });
 });
