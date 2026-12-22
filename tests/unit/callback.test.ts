@@ -67,6 +67,10 @@ describe("callback_data codec", () => {
       { kind: "history", count: 10 },
       { kind: "leave_yes" },
       { kind: "leave_cancel" },
+      { kind: "subs" },
+      { kind: "rmsub", userId: 42_001 },
+      { kind: "rmsub_yes", userId: 42_001 },
+      { kind: "pwd_cancel" },
     ];
 
     for (const action of actions) {
@@ -83,11 +87,16 @@ describe("callback_data codec", () => {
     expect(decodeCommandCallback("pgcmd:unknown")).toBeNull();
     expect(decodeCommandCallback("pgcmd:history:99")).toBeNull();
     expect(decodeCommandCallback("pgcmd:mute:forever")).toBeNull();
+    expect(decodeCommandCallback("pgcmd:rmsub:0")).toBeNull();
+    expect(decodeCommandCallback("pgcmd:rmsub_yes:notnum")).toBeNull();
     expect(() =>
       encodeCommandCallback({ kind: "cancel", shortId: "bad:id" })
     ).toThrow(PulsegramError);
     expect(() =>
       encodeCommandCallback({ kind: "mute", duration: "bad" })
     ).toThrow(PulsegramError);
+    expect(() => encodeCommandCallback({ kind: "rmsub", userId: 0 })).toThrow(
+      PulsegramError
+    );
   });
 });

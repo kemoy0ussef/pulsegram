@@ -70,6 +70,9 @@ const startTestDaemon = async (
   extra?: {
     readonly sweeperIntervalMs?: number | undefined;
     readonly seedOwner?: boolean | undefined;
+    readonly adminUserId?: number | undefined;
+    readonly registrationPassword?: string | undefined;
+    readonly passwordEntryTtlMs?: number | undefined;
   }
 ): Promise<{ readonly daemon: HubDaemon; readonly dataDir: string }> => {
   const dir =
@@ -82,7 +85,8 @@ const startTestDaemon = async (
 
   const config = resolveConfig({
     botToken: mockServer.botToken,
-    registrationPassword: REG_PASSWORD,
+    registrationPassword: extra?.registrationPassword ?? REG_PASSWORD,
+    adminUserId: extra?.adminUserId,
     hubHost: "127.0.0.1",
     dataDir: dir,
     apiBaseUrl: mockServer.baseUrl,
@@ -96,6 +100,7 @@ const startTestDaemon = async (
     pollTimeoutSeconds: 1,
     sweeperIntervalMs: extra?.sweeperIntervalMs ?? 50,
     sseHeartbeatMs: 5000,
+    passwordEntryTtlMs: extra?.passwordEntryTtlMs,
   });
   if (extra?.seedOwner !== false) {
     daemon.repos.upsertReceiver({
@@ -153,7 +158,8 @@ const postAndRead = async <S extends z.ZodType>(
 
 const waitForCondition = async (
   predicate: () => boolean,
-  timeoutMs = 3000
+  timeoutMs = 3000,
+  label?: string
 ): Promise<void> => {
   const deadline = Date.now() + timeoutMs;
   const check = async (): Promise<void> => {
@@ -161,7 +167,11 @@ const waitForCondition = async (
       return;
     }
     if (Date.now() >= deadline) {
-      throw new Error("Timed out waiting for condition");
+      throw new Error(
+        label === undefined
+          ? "Timed out waiting for condition"
+          : `Timed out waiting for condition: ${label}`
+      );
     }
     await abortableSleep(20);
     await check();
@@ -1521,5 +1531,521 @@ describe("Hub Daemon integration", () => {
     expect(body.receivers[0]?.username).toBe("updated_handle");
     expect(body.receivers[0]?.firstName).toBe("Updated");
     expect(body.receivers[0]?.lastName).toBe("Name");
+  });
+
+  it("supports admin-only bot menu to list subscribers, remove subscriber (without ban), and change registration password", async () => {
+    const { daemon } = await startTestDaemon(undefined, {
+      adminUserId: OWNER_ID,
+    });
+    daemon.repos.upsertReceiver({
+      userId: SECOND_ID,
+      username: "alice",
+      firstName: "Alice",
+    });
+
+    const pushMsg = async (
+      updateId: number,
+      userId: number,
+      text: string,
+      username?: string
+    ): Promise<void> => {
+      mockServer.pushUpdate({
+        update_id: updateId,
+        message: {
+          message_id: updateId,
+          date: 1_700_000_000,
+          chat: { id: userId, type: "private" },
+          from: {
+            id: userId,
+            is_bot: false,
+            first_name: userId === OWNER_ID ? "Owner" : "User",
+            ...(username === undefined ? {} : { username }),
+          },
+          text,
+        },
+      });
+      await waitForCondition(
+        () => (daemon.repos.getLastUpdateId() ?? 0) >= updateId
+      );
+    };
+
+    const pushCb = async (
+      updateId: number,
+      userId: number,
+      data: string,
+      username?: string
+    ): Promise<void> => {
+      mockServer.pushUpdate({
+        update_id: updateId,
+        callback_query: {
+          id: `cb_${String(updateId)}`,
+          from: {
+            id: userId,
+            is_bot: false,
+            first_name: userId === OWNER_ID ? "Owner" : "User",
+            ...(username === undefined ? {} : { username }),
+          },
+          data,
+          message: {
+            message_id: 600,
+            date: 1_700_000_000,
+            chat: { id: userId, type: "private" },
+          },
+        },
+      });
+      await waitForCondition(
+        () => (daemon.repos.getLastUpdateId() ?? 0) >= updateId
+      );
+    };
+
+    // 1. Admin gets admin reply keyboard; regular subscriber does not
+    await pushMsg(9601, OWNER_ID, "/menu");
+    await waitForCondition(
+      () =>
+        mockServer.calls.some((c) => {
+          if (c.method !== "sendMessage" || c.body?.chat_id !== OWNER_ID) {
+            return false;
+          }
+          const markup = c.body?.reply_markup;
+          return (
+            isPlainRecord(markup) &&
+            Array.isArray(markup.keyboard) &&
+            JSON.stringify(markup.keyboard).includes("👥 Subscribers") &&
+            JSON.stringify(markup.keyboard).includes("🔑 Password")
+          );
+        }),
+      3000,
+      "step 1a admin keyboard"
+    );
+
+    await pushMsg(9602, SECOND_ID, "/menu", "alice");
+    await waitForCondition(
+      () =>
+        mockServer.calls.some((c) => {
+          if (c.method !== "sendMessage" || c.body?.chat_id !== SECOND_ID) {
+            return false;
+          }
+          const markup = c.body?.reply_markup;
+          return (
+            isPlainRecord(markup) &&
+            Array.isArray(markup.keyboard) &&
+            !JSON.stringify(markup.keyboard).includes("👥 Subscribers")
+          );
+        }),
+      3000,
+      "step 1b non-admin keyboard"
+    );
+
+    // 2. Non-admin is blocked from admin commands and admin callbacks
+    await pushMsg(9603, SECOND_ID, "/subscribers", "alice");
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "sendMessage" &&
+            c.body?.chat_id === SECOND_ID &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("restricted to the bot admin")
+        ),
+      3000,
+      "step 2 non-admin blocked"
+    );
+    await pushCb(
+      9604,
+      SECOND_ID,
+      `pgcmd:rmsub_yes:${String(OWNER_ID)}`,
+      "alice"
+    );
+    expect(daemon.repos.isReceiverRegistered(OWNER_ID)).toBe(true);
+
+    // 3. Admin lists subscribers via menu button
+    await pushMsg(9605, OWNER_ID, "👥 Subscribers");
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "sendMessage" &&
+            c.body?.chat_id === OWNER_ID &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("Subscribers (2)") &&
+            c.body.text.includes("@alice")
+        ),
+      3000,
+      "step 3 subscribers list"
+    );
+
+    // 4. Admin removes subscriber via inline confirm (not ban)
+    await pushCb(9606, OWNER_ID, `pgcmd:rmsub:${String(SECOND_ID)}`);
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "editMessageText" &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("Remove subscriber?")
+        ),
+      3000,
+      "step 4a confirm remove"
+    );
+    await pushCb(9607, OWNER_ID, `pgcmd:rmsub_yes:${String(SECOND_ID)}`);
+    await waitForCondition(
+      () => !daemon.repos.isReceiverRegistered(SECOND_ID),
+      3000,
+      "step 4b removed"
+    );
+
+    // 5. Removed subscriber is NOT banned and can re-register with current password
+    await pushMsg(9608, SECOND_ID, `/start ${REG_PASSWORD}`, "alice");
+    await waitForCondition(
+      () => daemon.repos.isReceiverRegistered(SECOND_ID),
+      3000,
+      "step 5 re-registered"
+    );
+
+    // 6. Admin changes password interactively via button; message is deleted and not stored
+    await pushMsg(9609, OWNER_ID, "🔑 Password");
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "sendMessage" &&
+            c.body?.chat_id === OWNER_ID &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("Change Registration Password")
+        ),
+      3000,
+      "step 6a password prompt"
+    );
+    const newPass = "brand-new-secret-999";
+    await pushMsg(9610, OWNER_ID, newPass);
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "deleteMessage" &&
+            c.body?.chat_id === OWNER_ID &&
+            c.body?.message_id === 9610
+        ),
+      3000,
+      "step 6b password deleted"
+    );
+    // Plaintext password must not be stored in messages table
+    const storedMsgs = daemon.repos.listMessages({
+      chatId: OWNER_ID,
+      limit: 20,
+    });
+    expect(storedMsgs.some((m) => m.text?.includes(newPass) === true)).toBe(
+      false
+    );
+
+    // 7. Old password fails for new user; new password succeeds immediately
+    const thirdId = 42_099;
+    await pushMsg(9611, thirdId, `/start ${REG_PASSWORD}`, "bob");
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "sendMessage" &&
+            c.body?.chat_id === thirdId &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("Invalid password")
+        ),
+      3000,
+      "step 7a old password rejected"
+    );
+    expect(daemon.repos.isReceiverRegistered(thirdId)).toBe(false);
+
+    await pushMsg(9612, thirdId, `/start ${newPass}`, "bob");
+    await waitForCondition(
+      () => daemon.repos.isReceiverRegistered(thirdId),
+      3000,
+      "step 7b new password accepted"
+    );
+
+    // 8. Admin can also remove subscriber via /remove @username
+    await pushMsg(9613, OWNER_ID, "/remove @bob");
+    await waitForCondition(
+      () => !daemon.repos.isReceiverRegistered(thirdId),
+      3000,
+      "step 8 removed via /remove"
+    );
+  });
+
+  it("handles /-prefixed passwords, /cancel, swipe-replies to pending prompts, and password-entry TTL", async () => {
+    const { daemon } = await startTestDaemon(undefined, {
+      adminUserId: OWNER_ID,
+      passwordEntryTtlMs: 120,
+    });
+
+    const pushMsg = (
+      id: number,
+      userId: number,
+      text: string,
+      opts?: { readonly replyToMessageId?: number | undefined }
+    ): void => {
+      mockServer.pushUpdate({
+        update_id: id,
+        message: {
+          message_id: id,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: userId, type: "private" },
+          from: {
+            id: userId,
+            is_bot: false,
+            first_name: "Owner",
+            username: "owner",
+          },
+          text,
+          ...(opts?.replyToMessageId === undefined
+            ? {}
+            : {
+                reply_to_message: {
+                  message_id: opts.replyToMessageId,
+                  date: Math.floor(Date.now() / 1000),
+                  chat: { id: userId, type: "private" },
+                },
+              }),
+        },
+      });
+    };
+
+    // 1. Enter password mode, then cancel with /cancel
+    pushMsg(9701, OWNER_ID, "/password");
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "sendMessage" &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("Change Registration Password")
+        ),
+      3000,
+      "password prompt 1"
+    );
+    pushMsg(9702, OWNER_ID, "/cancel");
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "sendMessage" &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("Password change cancelled.")
+        ),
+      3000,
+      "password change cancelled"
+    );
+
+    // 2. Enter password mode and send a /-prefixed non-command password (/Secret123)
+    pushMsg(9703, OWNER_ID, "/password");
+    await waitForCondition(
+      () =>
+        mockServer.calls.filter(
+          (c) =>
+            c.method === "sendMessage" &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("Change Registration Password")
+        ).length >= 2,
+      3000,
+      "password prompt 2"
+    );
+    pushMsg(9704, OWNER_ID, "/Secret123");
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "deleteMessage" &&
+            c.body?.chat_id === OWNER_ID &&
+            c.body?.message_id === 9704
+        ),
+      3000,
+      "slash password deleted"
+    );
+    expect(
+      mockServer.calls.some(
+        (c) =>
+          c.method === "sendMessage" &&
+          typeof c.body?.text === "string" &&
+          c.body.text.includes("Unknown command")
+      )
+    ).toBe(false);
+
+    // New user can register with /Secret123
+    const slashUser = 42_111;
+    pushMsg(9705, slashUser, "/start /Secret123");
+    await waitForCondition(
+      () => daemon.repos.isReceiverRegistered(slashUser),
+      3000,
+      "slash password accepted"
+    );
+
+    // 3. Explicit swipe-reply to a pending prompt must NOT be hijacked as a password
+    const promptRes = await postJson(daemon, "/v1/prompts", {
+      to: OWNER_ID,
+      text: "Approve release?",
+      ttlMs: 60_000,
+    });
+    const createdPrompt = await readJson(promptRes, CreatePromptResponseSchema);
+
+    pushMsg(9706, OWNER_ID, "/password");
+    await waitForCondition(
+      () =>
+        mockServer.calls.filter(
+          (c) =>
+            c.method === "sendMessage" &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("Change Registration Password")
+        ).length >= 3,
+      3000,
+      "password prompt 3"
+    );
+    pushMsg(9707, OWNER_ID, "Approved!", {
+      replyToMessageId: createdPrompt.telegramMessageId,
+    });
+    await waitForCondition(
+      () =>
+        daemon.repos.getPromptById(createdPrompt.promptId)?.status ===
+        "answered",
+      3000,
+      "prompt answered via swipe-reply"
+    );
+    expect(
+      mockServer.calls.some(
+        (c) =>
+          c.method === "deleteMessage" &&
+          c.body?.chat_id === OWNER_ID &&
+          c.body?.message_id === 9707
+      )
+    ).toBe(false);
+
+    // 4. After TTL expires (120ms), a plain message is NOT treated as a password
+    await abortableSleep(180);
+    pushMsg(9708, OWNER_ID, "just a normal message after ttl");
+    await waitForCondition(
+      () =>
+        daemon.repos
+          .listMessages({ chatId: OWNER_ID, limit: 10 })
+          .some((m) => m.text === "just a normal message after ttl"),
+      3000,
+      "message recorded normally after password TTL expiry"
+    );
+    expect(
+      mockServer.calls.some(
+        (c) =>
+          c.method === "deleteMessage" &&
+          c.body?.chat_id === OWNER_ID &&
+          c.body?.message_id === 9708
+      )
+    ).toBe(false);
+  });
+
+  it("persists in-bot password across same-config restart but honors changed PULSEGRAM_REGISTER_PASSWORD", async () => {
+    const first = await startTestDaemon(undefined, {
+      adminUserId: OWNER_ID,
+      registrationPassword: "initial-env-pass",
+    });
+
+    mockServer.pushUpdate({
+      update_id: 9801,
+      message: {
+        message_id: 9801,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: OWNER_ID, type: "private" },
+        from: {
+          id: OWNER_ID,
+          is_bot: false,
+          first_name: "Owner",
+          username: "owner",
+        },
+        text: "/password inbot-pass-2",
+      },
+    });
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "sendMessage" &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("Registration password updated")
+        ),
+      3000,
+      "in-bot password updated"
+    );
+
+    const savedDataDir = first.dataDir;
+    await first.daemon.close();
+    activeDaemons.pop();
+
+    // Restart with the SAME startup password -> in-bot password must still be active
+    const second = await startTestDaemon(savedDataDir, {
+      adminUserId: OWNER_ID,
+      registrationPassword: "initial-env-pass",
+      seedOwner: false,
+    });
+    const userA = 42_201;
+    mockServer.pushUpdate({
+      update_id: 9802,
+      message: {
+        message_id: 9802,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: userA, type: "private" },
+        from: { id: userA, is_bot: false, first_name: "UserA" },
+        text: "/start inbot-pass-2",
+      },
+    });
+    await waitForCondition(
+      () => second.daemon.repos.isReceiverRegistered(userA),
+      3000,
+      "in-bot password persists across same-config restart"
+    );
+
+    await second.daemon.close();
+    activeDaemons.pop();
+
+    // Restart with a CHANGED startup password -> new env password must override bot_state
+    const third = await startTestDaemon(savedDataDir, {
+      adminUserId: OWNER_ID,
+      registrationPassword: "rotated-env-pass-3",
+      seedOwner: false,
+    });
+    const userB = 42_202;
+    mockServer.pushUpdate({
+      update_id: 9803,
+      message: {
+        message_id: 9803,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: userB, type: "private" },
+        from: { id: userB, is_bot: false, first_name: "UserB" },
+        text: "/start inbot-pass-2",
+      },
+    });
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "sendMessage" &&
+            c.body?.chat_id === userB &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("Invalid password")
+        ),
+      3000,
+      "old in-bot password rejected after env password changed"
+    );
+    expect(third.daemon.repos.isReceiverRegistered(userB)).toBe(false);
+
+    mockServer.pushUpdate({
+      update_id: 9804,
+      message: {
+        message_id: 9804,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: userB, type: "private" },
+        from: { id: userB, is_bot: false, first_name: "UserB" },
+        text: "/start rotated-env-pass-3",
+      },
+    });
+    await waitForCondition(
+      () => third.daemon.repos.isReceiverRegistered(userB),
+      3000,
+      "changed env password accepted on restart"
+    );
   });
 });

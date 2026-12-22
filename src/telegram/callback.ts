@@ -102,7 +102,11 @@ export type CommandCallbackAction =
   | { readonly kind: "unmute" }
   | { readonly kind: "history"; readonly count: number }
   | { readonly kind: "leave_yes" }
-  | { readonly kind: "leave_cancel" };
+  | { readonly kind: "leave_cancel" }
+  | { readonly kind: "subs" }
+  | { readonly kind: "rmsub"; readonly userId: number }
+  | { readonly kind: "rmsub_yes"; readonly userId: number }
+  | { readonly kind: "pwd_cancel" };
 
 const serializeCommandCallback = (action: CommandCallbackAction): string => {
   switch (action.kind) {
@@ -111,7 +115,9 @@ const serializeCommandCallback = (action: CommandCallbackAction): string => {
     case "cancel_all":
     case "unmute":
     case "leave_yes":
-    case "leave_cancel": {
+    case "leave_cancel":
+    case "subs":
+    case "pwd_cancel": {
       return `${COMMAND_CALLBACK_PREFIX}:${action.kind}`;
     }
     case "cancel": {
@@ -138,6 +144,15 @@ const serializeCommandCallback = (action: CommandCallbackAction): string => {
       }
       return `${COMMAND_CALLBACK_PREFIX}:history:${String(action.count)}`;
     }
+    case "rmsub":
+    case "rmsub_yes": {
+      if (!Number.isSafeInteger(action.userId) || action.userId <= 0) {
+        throw createValidationError(
+          `Invalid userId ${String(action.userId)} for command callback`
+        );
+      }
+      return `${COMMAND_CALLBACK_PREFIX}:${action.kind}:${String(action.userId)}`;
+    }
     default: {
       throw createValidationError("Unsupported command callback action");
     }
@@ -160,6 +175,65 @@ export const encodeCommandCallback = (
   return encoded;
 };
 
+const decodeTwoPartCommandCallback = (
+  kind: string
+): CommandCallbackAction | null => {
+  switch (kind) {
+    case "status": {
+      return { kind: "status" };
+    }
+    case "pending": {
+      return { kind: "pending" };
+    }
+    case "cancel_all": {
+      return { kind: "cancel_all" };
+    }
+    case "unmute": {
+      return { kind: "unmute" };
+    }
+    case "leave_yes": {
+      return { kind: "leave_yes" };
+    }
+    case "leave_cancel": {
+      return { kind: "leave_cancel" };
+    }
+    case "subs": {
+      return { kind: "subs" };
+    }
+    case "pwd_cancel": {
+      return { kind: "pwd_cancel" };
+    }
+    default: {
+      return null;
+    }
+  }
+};
+
+const decodeThreePartCommandCallback = (
+  kind: string,
+  arg: string
+): CommandCallbackAction | null => {
+  if (kind === "cancel" && SHORT_ID_PATTERN.test(arg)) {
+    return { kind: "cancel", shortId: arg };
+  }
+  if (kind === "mute" && DURATION_ARG_PATTERN.test(arg)) {
+    return { kind: "mute", duration: arg.toLowerCase() };
+  }
+  if (kind === "history" && DIGITS_PATTERN.test(arg)) {
+    const count = Math.trunc(Number(arg));
+    if (ALLOWED_HISTORY_COUNTS.has(count)) {
+      return { kind: "history", count };
+    }
+  }
+  if ((kind === "rmsub" || kind === "rmsub_yes") && DIGITS_PATTERN.test(arg)) {
+    const userId = Math.trunc(Number(arg));
+    if (Number.isSafeInteger(userId) && userId > 0) {
+      return { kind, userId };
+    }
+  }
+  return null;
+};
+
 /**
  * Decodes a `pgcmd:...` inline button payload, or returns null if unrecognized.
  */
@@ -171,53 +245,12 @@ export const decodeCommandCallback = (
     return null;
   }
 
-  if (parts.length === 2) {
-    const [, kind] = parts;
-    if (kind === undefined) {
-      return null;
-    }
-    switch (kind) {
-      case "status": {
-        return { kind: "status" };
-      }
-      case "pending": {
-        return { kind: "pending" };
-      }
-      case "cancel_all": {
-        return { kind: "cancel_all" };
-      }
-      case "unmute": {
-        return { kind: "unmute" };
-      }
-      case "leave_yes": {
-        return { kind: "leave_yes" };
-      }
-      case "leave_cancel": {
-        return { kind: "leave_cancel" };
-      }
-      default: {
-        return null;
-      }
-    }
+  if (parts.length === 2 && parts[1] !== undefined) {
+    return decodeTwoPartCommandCallback(parts[1]);
   }
 
-  if (parts.length === 3) {
-    const [, kind, arg] = parts;
-    if (arg === undefined) {
-      return null;
-    }
-    if (kind === "cancel" && SHORT_ID_PATTERN.test(arg)) {
-      return { kind: "cancel", shortId: arg };
-    }
-    if (kind === "mute" && DURATION_ARG_PATTERN.test(arg)) {
-      return { kind: "mute", duration: arg.toLowerCase() };
-    }
-    if (kind === "history" && DIGITS_PATTERN.test(arg)) {
-      const count = Math.trunc(Number(arg));
-      if (ALLOWED_HISTORY_COUNTS.has(count)) {
-        return { kind: "history", count };
-      }
-    }
+  if (parts.length === 3 && parts[1] !== undefined && parts[2] !== undefined) {
+    return decodeThreePartCommandCallback(parts[1], parts[2]);
   }
 
   return null;

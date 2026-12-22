@@ -98,6 +98,7 @@ export interface RegistrationAttempt {
 export interface PulsegramFileConfig {
   readonly botToken?: string | undefined;
   readonly registrationPasswordHash?: string | undefined;
+  readonly adminUserId?: number | undefined;
   readonly hubHost?: string | undefined;
   readonly hubPort?: number | undefined;
   readonly hubUrl?: string | undefined;
@@ -109,6 +110,7 @@ export interface PulsegramConfigInput {
   readonly botToken?: string | undefined;
   readonly registrationPassword?: string | undefined;
   readonly registrationPasswordHash?: string | undefined;
+  readonly adminUserId?: number | undefined;
   readonly hubHost?: string | undefined;
   readonly hubPort?: number | undefined;
   readonly hubUrl?: string | undefined;
@@ -123,6 +125,7 @@ export interface ResolvedPulsegramConfig {
   readonly botToken: string;
   readonly registrationPassword: string | undefined;
   readonly registrationPasswordHash: string | undefined;
+  readonly adminUserId: number | undefined;
   readonly hubHost: string;
   readonly hubPort: number;
   readonly hubUrl: string;

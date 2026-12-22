@@ -1,3 +1,11 @@
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+
+import {
+  getConfigFilePath,
+  loadConfigFile,
+  saveConfigFile,
+} from "../core/config.js";
 import { formatDuration } from "../core/duration.js";
 import {
   escapeHtml,
@@ -6,6 +14,7 @@ import {
 } from "../core/format.js";
 import type { Logger } from "../core/logger.js";
 import {
+  hashPassword,
   hasRegistrationPassword,
   verifyRegistrationPassword,
 } from "../core/password.js";
@@ -41,12 +50,35 @@ const START_COMMAND_PATTERN =
   /^\/start(?:@[a-zA-Z0-9_]+)?(?:\s+(?<password>.*))?$/su;
 const MAX_FAILED_PASSWORD_ATTEMPTS = 5;
 const PASSWORD_LOCKOUT_MS = 15 * 60_000;
+const DEFAULT_PASSWORD_ENTRY_TTL_MS = 5 * 60_000;
+export const REGISTRATION_PASSWORD_HASH_STATE_KEY =
+  "registration_password_hash";
+export const REGISTRATION_PASSWORD_BASE_FINGERPRINT_STATE_KEY =
+  "registration_password_base_fingerprint";
+
+const computeRegistrationFingerprint = (
+  config: Pick<
+    ResolvedPulsegramConfig,
+    "registrationPassword" | "registrationPasswordHash"
+  >
+): string =>
+  createHash("sha256")
+    .update(
+      JSON.stringify({
+        p: config.registrationPassword ?? null,
+        h: config.registrationPasswordHash ?? null,
+      })
+    )
+    .digest("hex");
 
 export interface UpdateRouterOptions {
   readonly registrationConfig: Pick<
     ResolvedPulsegramConfig,
     "registrationPassword" | "registrationPasswordHash"
   >;
+  readonly adminUserId?: number | undefined;
+  readonly dataDir?: string | undefined;
+  readonly passwordEntryTtlMs?: number | undefined;
   readonly startedAtMs: number;
   readonly repos: PulsegramRepositories;
   readonly telegram: TelegramClient;
@@ -148,8 +180,103 @@ const isPrivateHumanCallback = (
 export const createUpdateRouter = (
   options: UpdateRouterOptions
 ): UpdateRouter => {
-  const { registrationConfig, startedAtMs, repos, telegram, events, logger } =
-    options;
+  const {
+    registrationConfig,
+    adminUserId,
+    dataDir,
+    passwordEntryTtlMs = DEFAULT_PASSWORD_ENTRY_TTL_MS,
+    startedAtMs,
+    repos,
+    telegram,
+    events,
+    logger,
+  } = options;
+  const awaitingNewPasswordChats = new Map<number, number>();
+  const startupRegistrationFingerprint =
+    computeRegistrationFingerprint(registrationConfig);
+  const hasStartupPassword = hasRegistrationPassword(registrationConfig);
+  let passwordUpdatedInProcess = false;
+
+  const isAdminUser = (userId: number): boolean =>
+    adminUserId !== undefined && userId === adminUserId;
+
+  const isAwaitingNewPassword = (chatId: number): boolean => {
+    const expiresAt = awaitingNewPasswordChats.get(chatId);
+    if (expiresAt === undefined) {
+      return false;
+    }
+    if (Date.now() >= expiresAt) {
+      awaitingNewPasswordChats.delete(chatId);
+      return false;
+    }
+    return true;
+  };
+
+  const setAwaitingNewPassword = (chatId: number, awaiting: boolean): void => {
+    if (awaiting) {
+      awaitingNewPasswordChats.set(chatId, Date.now() + passwordEntryTtlMs);
+    } else {
+      awaitingNewPasswordChats.delete(chatId);
+    }
+  };
+
+  const getEffectiveRegistrationConfig = (): Pick<
+    ResolvedPulsegramConfig,
+    "registrationPassword" | "registrationPasswordHash"
+  > => {
+    const storedHash = repos.getState(REGISTRATION_PASSWORD_HASH_STATE_KEY);
+    if (storedHash !== null && storedHash.length > 0) {
+      if (passwordUpdatedInProcess || !hasStartupPassword) {
+        return {
+          registrationPassword: undefined,
+          registrationPasswordHash: storedHash,
+        };
+      }
+      const storedFingerprint = repos.getState(
+        REGISTRATION_PASSWORD_BASE_FINGERPRINT_STATE_KEY
+      );
+      if (storedFingerprint === startupRegistrationFingerprint) {
+        return {
+          registrationPassword: undefined,
+          registrationPasswordHash: storedHash,
+        };
+      }
+    }
+    return registrationConfig;
+  };
+
+  const updateRegistrationPassword = (newPassword: string): void => {
+    logger.addSecret(newPassword);
+    const newHash = hashPassword(newPassword);
+    let syncedConfigJson = false;
+    if (dataDir !== undefined && existsSync(getConfigFilePath(dataDir))) {
+      try {
+        const existingConfig = loadConfigFile(dataDir);
+        saveConfigFile(dataDir, {
+          ...existingConfig,
+          registrationPasswordHash: newHash,
+        });
+        syncedConfigJson = true;
+      } catch (error) {
+        logger.debug("Could not sync updated password hash to config.json", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    const baseFingerprint = syncedConfigJson
+      ? computeRegistrationFingerprint({
+          registrationPassword: registrationConfig.registrationPassword,
+          registrationPasswordHash: newHash,
+        })
+      : startupRegistrationFingerprint;
+    repos.setState(REGISTRATION_PASSWORD_HASH_STATE_KEY, newHash);
+    repos.setState(
+      REGISTRATION_PASSWORD_BASE_FINGERPRINT_STATE_KEY,
+      baseFingerprint
+    );
+    passwordUpdatedInProcess = true;
+    logger.info("Registration password updated by bot admin");
+  };
 
   const stripStaleButtons = async (
     chatId: number,
@@ -242,7 +369,7 @@ export const createUpdateRouter = (
 
     const isValid = verifyRegistrationPassword(
       candidatePassword,
-      registrationConfig
+      getEffectiveRegistrationConfig()
     );
     if (!isValid) {
       const failure = repos.recordFailedPasswordAttempt(user.id, {
@@ -287,7 +414,7 @@ export const createUpdateRouter = (
       text: `You are now registered! Your user ID is <code>${String(receiver.userId)}</code>.\n\n${buildHelpHtml()}`,
       isPreformattedHtml: true,
       parseMode: "HTML",
-      replyMarkup: buildMainReplyKeyboard(),
+      replyMarkup: buildMainReplyKeyboard(isAdminUser(receiver.userId)),
     });
   };
 
@@ -299,7 +426,7 @@ export const createUpdateRouter = (
       return;
     }
 
-    if (!hasRegistrationPassword(registrationConfig)) {
+    if (!hasRegistrationPassword(getEffectiveRegistrationConfig())) {
       logger.debug(
         "Dropped message from unregistered user (no registration password configured)",
         { fromId: user.id }
@@ -400,6 +527,7 @@ export const createUpdateRouter = (
     if (commandAction !== null) {
       await handleCommandCallback(commandAction, callbackQuery, {
         chatId: callbackQuery.from.id,
+        isAdmin: isAdminUser(callbackQuery.from.id),
         startedAtMs,
         repos,
         telegram,
@@ -408,6 +536,9 @@ export const createUpdateRouter = (
         markPromptCancelledOnTelegram: async (prompt) => {
           await markPromptClosedOnTelegram(prompt, "<b>Cancelled</b>");
         },
+        setAwaitingNewPassword,
+        updateRegistrationPassword,
+        tryDeletePasswordMessage,
       });
       return;
     }
@@ -558,6 +689,65 @@ export const createUpdateRouter = (
     return !isExplicitReplyToPendingPrompt || isKnownOwnerCommand(text);
   };
 
+  const handlePendingAdminPasswordInput = async (
+    msg: TelegramMessage,
+    userId: number,
+    text: string
+  ): Promise<boolean> => {
+    if (!isAdminUser(userId) || !isAwaitingNewPassword(userId)) {
+      return false;
+    }
+
+    const replyToId = msg.reply_to_message?.message_id ?? null;
+    if (
+      replyToId !== null &&
+      repos.getPromptByTelegramMessageId(replyToId, msg.chat.id)?.status ===
+        "pending"
+    ) {
+      return false;
+    }
+
+    const parsedCommand = resolveCommandFromText(text);
+    if (
+      parsedCommand !== null &&
+      !parsedCommand.fromButton &&
+      parsedCommand.cmd === "cancel" &&
+      parsedCommand.args.trim().length === 0
+    ) {
+      setAwaitingNewPassword(userId, false);
+      await telegram.sendMessage({
+        chatId: msg.chat.id,
+        text: "Password change cancelled.",
+        parseMode: "HTML",
+      });
+      return true;
+    }
+
+    if (isKnownOwnerCommand(text)) {
+      setAwaitingNewPassword(userId, false);
+      return false;
+    }
+
+    await tryDeletePasswordMessage(msg.chat.id, msg.message_id);
+    const trimmed = text.trim();
+    if (trimmed.length === 0) {
+      await telegram.sendMessage({
+        chatId: msg.chat.id,
+        text: "Password cannot be empty. Send a new password or tap Cancel.",
+        parseMode: "HTML",
+      });
+      return true;
+    }
+    updateRegistrationPassword(trimmed);
+    setAwaitingNewPassword(userId, false);
+    await telegram.sendMessage({
+      chatId: msg.chat.id,
+      text: "Registration password updated. New subscribers will need the new password to register.",
+      parseMode: "HTML",
+    });
+    return true;
+  };
+
   const handleInboundMessage = async (msg: TelegramMessage): Promise<void> => {
     if (!isPrivateHumanMessage(msg)) {
       logger.debug("Dropped non-private or bot inbound message", {
@@ -577,9 +767,17 @@ export const createUpdateRouter = (
     refreshReceiverProfileIfChanged(msg.from);
 
     const text = msg.text ?? msg.caption ?? "";
-    if (shouldInterceptOwnerCommand(msg, text)) {
+    if (await handlePendingAdminPasswordInput(msg, userId, text)) {
+      return;
+    }
+
+    const isCommand = shouldInterceptOwnerCommand(msg, text);
+
+    if (isCommand) {
       const handled = await handleOwnerCommand(text, {
         chatId: msg.chat.id,
+        isAdmin: isAdminUser(userId),
+        messageId: msg.message_id,
         startedAtMs,
         repos,
         telegram,
@@ -588,6 +786,9 @@ export const createUpdateRouter = (
         markPromptCancelledOnTelegram: async (prompt) => {
           await markPromptClosedOnTelegram(prompt, "<b>Cancelled</b>");
         },
+        setAwaitingNewPassword,
+        updateRegistrationPassword,
+        tryDeletePasswordMessage,
       });
       if (handled) {
         return;

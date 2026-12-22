@@ -1,7 +1,7 @@
 import { formatDuration, parseDuration } from "../core/duration.js";
-import { escapeHtml } from "../core/format.js";
+import { escapeHtml, TELEGRAM_MAX_MESSAGE_LENGTH } from "../core/format.js";
 import type { Logger } from "../core/logger.js";
-import type { PromptRecord } from "../core/types.js";
+import type { PromptRecord, ReceiverRecord } from "../core/types.js";
 import type { PulsegramRepositories } from "../db/repositories.js";
 import { encodeCommandCallback } from "../telegram/callback.js";
 import type { CommandCallbackAction } from "../telegram/callback.js";
@@ -20,6 +20,7 @@ const COMMAND_PATTERN =
   /^\/(?<cmd>[a-zA-Z0-9_]+)(?:@[a-zA-Z0-9_]+)?(?:\s+(?<args>.*))?$/su;
 
 const MAX_PENDING_CANCEL_BUTTONS = 10;
+const MAX_SUBSCRIBER_REMOVE_BUTTONS = 10;
 
 const MENU_BUTTON_LABELS = {
   status: "📊 Status",
@@ -28,6 +29,8 @@ const MENU_BUTTON_LABELS = {
   unmute: "🔔 Unmute",
   history: "🕘 History",
   leave: "🚪 Leave",
+  subscribers: "👥 Subscribers",
+  password: "🔑 Password",
 } as const;
 
 const MENU_BUTTON_TO_CMD = new Map<string, string>([
@@ -37,6 +40,8 @@ const MENU_BUTTON_TO_CMD = new Map<string, string>([
   [MENU_BUTTON_LABELS.unmute, "unmute"],
   [MENU_BUTTON_LABELS.history, "history"],
   [MENU_BUTTON_LABELS.leave, "leave_prompt"],
+  [MENU_BUTTON_LABELS.subscribers, "subscribers"],
+  [MENU_BUTTON_LABELS.password, "password"],
 ]);
 
 const KNOWN_OWNER_COMMANDS = new Set([
@@ -51,22 +56,38 @@ const KNOWN_OWNER_COMMANDS = new Set([
   "help",
   "start",
   "menu",
+  "subscribers",
+  "receivers",
+  "remove",
+  "password",
+  "setpassword",
 ]);
 
 export const DEFAULT_BOT_COMMANDS: readonly TelegramBotCommand[] = [
   { command: "start", description: "Open menu or register" },
 ];
 
-export const buildMainReplyKeyboard = (): ReplyKeyboardMarkup => ({
-  keyboard: [
+export const buildMainReplyKeyboard = (
+  isAdmin = false
+): ReplyKeyboardMarkup => {
+  const keyboard: { readonly text: string }[][] = [
     [{ text: MENU_BUTTON_LABELS.status }, { text: MENU_BUTTON_LABELS.pending }],
     [{ text: MENU_BUTTON_LABELS.mute }, { text: MENU_BUTTON_LABELS.unmute }],
     [{ text: MENU_BUTTON_LABELS.history }, { text: MENU_BUTTON_LABELS.leave }],
-  ],
-  is_persistent: true,
-  resize_keyboard: true,
-  input_field_placeholder: "Choose a command or reply...",
-});
+  ];
+  if (isAdmin) {
+    keyboard.push([
+      { text: MENU_BUTTON_LABELS.subscribers },
+      { text: MENU_BUTTON_LABELS.password },
+    ]);
+  }
+  return {
+    keyboard,
+    is_persistent: true,
+    resize_keyboard: true,
+    input_field_placeholder: "Choose a command or reply...",
+  };
+};
 
 export interface ParsedOwnerCommand {
   readonly cmd: string;
@@ -117,6 +138,8 @@ export const syncDefaultBotCommands = async (
 
 export interface CommandContext {
   readonly chatId: number;
+  readonly isAdmin: boolean;
+  readonly messageId?: number | undefined;
   readonly startedAtMs: number;
   readonly repos: PulsegramRepositories;
   readonly telegram: TelegramClient;
@@ -124,6 +147,12 @@ export interface CommandContext {
   readonly logger: Logger;
   readonly markPromptCancelledOnTelegram: (
     prompt: PromptRecord
+  ) => Promise<void>;
+  readonly setAwaitingNewPassword: (chatId: number, awaiting: boolean) => void;
+  readonly updateRegistrationPassword: (newPassword: string) => void;
+  readonly tryDeletePasswordMessage: (
+    chatId: number,
+    messageId: number
   ) => Promise<void>;
 }
 
@@ -332,6 +361,176 @@ const buildLeaveConfirmView = (): CommandView => ({
   },
 });
 
+const formatSubscriberLabel = (r: ReceiverRecord): string => {
+  const cleanUsername =
+    r.username === null ? "" : r.username.trim().replace(/^@+/u, "");
+  if (cleanUsername.length > 0) {
+    return `@${cleanUsername}`;
+  }
+  const fullName = [r.firstName, r.lastName].filter(Boolean).join(" ").trim();
+  if (fullName.length > 0) {
+    return fullName;
+  }
+  return String(r.userId);
+};
+
+const formatSubscriberLine = (
+  r: ReceiverRecord,
+  adminChatId: number,
+  nowMs: number
+): string => {
+  const cleanUsername =
+    r.username === null ? "" : r.username.trim().replace(/^@+/u, "");
+  const handle =
+    cleanUsername.length > 0
+      ? `@${escapeHtml(cleanUsername)}`
+      : "(no @username)";
+  const name = [r.firstName, r.lastName].filter(Boolean).join(" ").trim();
+  const nameTag = name.length > 0 ? ` (${escapeHtml(name)})` : "";
+  const adminTag = r.userId === adminChatId ? " <b>[admin]</b>" : "";
+  const muteTag =
+    r.mutedUntil !== null && r.mutedUntil > nowMs ? " <i>[muted]</i>" : "";
+  return `• <code>${String(r.userId)}</code> ${handle}${nameTag}${adminTag}${muteTag}`;
+};
+
+const buildSubscribersView = (ctx: CommandContext): CommandView => {
+  const receivers = ctx.repos.listReceivers();
+  if (receivers.length === 0) {
+    return {
+      html: "No registered subscribers.",
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            {
+              text: "↻ Refresh",
+              callback_data: encodeCommandCallback({ kind: "subs" }),
+            },
+          ],
+        ],
+      },
+    };
+  }
+
+  const nowMs = Date.now();
+  const lines = receivers.map((r) =>
+    formatSubscriberLine(r, ctx.chatId, nowMs)
+  );
+  const allRemovable = receivers.filter((r) => r.userId !== ctx.chatId);
+  const removable = allRemovable.slice(0, MAX_SUBSCRIBER_REMOVE_BUTTONS);
+
+  const rows: InlineKeyboardButton[][] = [];
+  for (let i = 0; i < removable.length; i += 2) {
+    const slice = removable.slice(i, i + 2);
+    rows.push(
+      slice.map((r) => {
+        const label = formatSubscriberLabel(r);
+        const shortLabel =
+          label.length > 20 ? `${label.slice(0, 17)}...` : label;
+        return {
+          text: `🗑 ${shortLabel}`,
+          callback_data: encodeCommandCallback({
+            kind: "rmsub",
+            userId: r.userId,
+          }),
+        };
+      })
+    );
+  }
+
+  rows.push([
+    {
+      text: "↻ Refresh",
+      callback_data: encodeCommandCallback({ kind: "subs" }),
+    },
+  ]);
+
+  const header = `<b>Subscribers (${String(receivers.length)})</b>`;
+  const hintLine =
+    allRemovable.length > MAX_SUBSCRIBER_REMOVE_BUTTONS
+      ? "\n\n<i>Use /remove &lt;id|@username&gt; to remove subscribers not listed on buttons.</i>"
+      : "";
+  const maxLinesBudget = Math.max(
+    64,
+    TELEGRAM_MAX_MESSAGE_LENGTH - header.length - hintLine.length - 48
+  );
+  const includedLines: string[] = [];
+  let usedLength = 0;
+  for (const line of lines) {
+    const addition = (includedLines.length > 0 ? 1 : 0) + line.length;
+    if (usedLength + addition > maxLinesBudget && includedLines.length > 0) {
+      break;
+    }
+    includedLines.push(line);
+    usedLength += addition;
+  }
+  const omittedCount = lines.length - includedLines.length;
+  if (omittedCount > 0) {
+    includedLines.push(`… and ${String(omittedCount)} more`);
+  }
+
+  return {
+    html: `${header}\n${includedLines.join("\n")}${hintLine}`,
+    replyMarkup: { inline_keyboard: rows },
+  };
+};
+
+const buildRemoveSubscriberConfirmView = (
+  receiver: ReceiverRecord
+): CommandView => {
+  const cleanUsername =
+    receiver.username === null
+      ? ""
+      : receiver.username.trim().replace(/^@+/u, "");
+  const handle =
+    cleanUsername.length > 0
+      ? `@${escapeHtml(cleanUsername)}`
+      : "(no @username)";
+  const name = [receiver.firstName, receiver.lastName]
+    .filter(Boolean)
+    .join(" ")
+    .trim();
+  const nameTag = name.length > 0 ? ` (${escapeHtml(name)})` : "";
+
+  return {
+    html: [
+      "<b>Remove subscriber?</b>",
+      `<code>${String(receiver.userId)}</code> ${handle}${nameTag}`,
+      "They will be unregistered (not banned) and can re-register anytime with /start.",
+    ].join("\n"),
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          {
+            text: "Confirm Remove",
+            callback_data: encodeCommandCallback({
+              kind: "rmsub_yes",
+              userId: receiver.userId,
+            }),
+          },
+          {
+            text: "Cancel",
+            callback_data: encodeCommandCallback({ kind: "subs" }),
+          },
+        ],
+      ],
+    },
+  };
+};
+
+const buildPasswordPromptView = (): CommandView => ({
+  html: "<b>Change Registration Password</b>\nSend the new registration password as your next message (it will be deleted automatically).",
+  replyMarkup: {
+    inline_keyboard: [
+      [
+        {
+          text: "Cancel",
+          callback_data: encodeCommandCallback({ kind: "pwd_cancel" }),
+        },
+      ],
+    ],
+  },
+});
+
 const sendView = async (
   ctx: CommandContext,
   view: CommandView
@@ -502,6 +701,7 @@ const handleHistory = async (
 };
 
 const performReceiverLeave = async (ctx: CommandContext): Promise<void> => {
+  ctx.setAwaitingNewPassword(ctx.chatId, false);
   const result = ctx.repos.removeReceiver(ctx.chatId);
   await Promise.all(
     result.cancelledPrompts.map(async (prompt) => {
@@ -524,12 +724,189 @@ const handleLeave = async (ctx: CommandContext): Promise<void> => {
   });
 };
 
+const removeSubscriberByAdmin = async (
+  ctx: CommandContext,
+  targetUserId: number
+): Promise<boolean> => {
+  ctx.setAwaitingNewPassword(targetUserId, false);
+  const result = ctx.repos.removeReceiver(targetUserId);
+  ctx.repos.clearRegistrationAttempt(targetUserId);
+  await Promise.all(
+    result.cancelledPrompts.map(async (prompt) => {
+      ctx.events.emit("prompt.updated", prompt);
+      await ctx.markPromptCancelledOnTelegram(prompt);
+    })
+  );
+  if (result.removed) {
+    ctx.events.emit("receiver.removed", { userId: targetUserId });
+    if (targetUserId !== ctx.chatId) {
+      try {
+        await ctx.telegram.sendMessage({
+          chatId: targetUserId,
+          text: "You have been removed from Pulsegram by an admin. Send /start to register again.",
+          parseMode: "HTML",
+          replyMarkup: { remove_keyboard: true },
+        });
+      } catch (error) {
+        ctx.logger.debug("Could not notify removed subscriber on Telegram", {
+          targetUserId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
+  return result.removed;
+};
+
+const sendAdminOnlyMessage = async (ctx: CommandContext): Promise<void> => {
+  await ctx.telegram.sendMessage({
+    chatId: ctx.chatId,
+    text: "This command is restricted to the bot admin.",
+    parseMode: "HTML",
+  });
+};
+
+const handleRemoveSubscriberCommand = async (
+  ctx: CommandContext,
+  rawArgs: string
+): Promise<void> => {
+  if (!ctx.isAdmin) {
+    await sendAdminOnlyMessage(ctx);
+    return;
+  }
+  const target = rawArgs.trim();
+  if (target.length === 0) {
+    await sendView(ctx, buildSubscribersView(ctx));
+    return;
+  }
+  const receiver = ctx.repos.resolveReceiver(target);
+  if (receiver === null) {
+    await ctx.telegram.sendMessage({
+      chatId: ctx.chatId,
+      text: `No registered subscriber found matching <code>${escapeHtml(target)}</code>.`,
+      isPreformattedHtml: true,
+      parseMode: "HTML",
+    });
+    return;
+  }
+  await removeSubscriberByAdmin(ctx, receiver.userId);
+  const label = formatSubscriberLabel(receiver);
+  await ctx.telegram.sendMessage({
+    chatId: ctx.chatId,
+    text: `Removed subscriber <code>${String(receiver.userId)}</code> (${escapeHtml(label)}). They can re-register anytime with /start.`,
+    isPreformattedHtml: true,
+    parseMode: "HTML",
+    replyMarkup:
+      receiver.userId === ctx.chatId ? { remove_keyboard: true } : undefined,
+  });
+};
+
+const handlePasswordCommand = async (
+  ctx: CommandContext,
+  rawArgs: string
+): Promise<void> => {
+  if (!ctx.isAdmin) {
+    await sendAdminOnlyMessage(ctx);
+    return;
+  }
+  const newPassword = rawArgs.trim();
+  if (newPassword.length > 0) {
+    if (ctx.messageId !== undefined) {
+      await ctx.tryDeletePasswordMessage(ctx.chatId, ctx.messageId);
+    }
+    ctx.setAwaitingNewPassword(ctx.chatId, false);
+    ctx.updateRegistrationPassword(newPassword);
+    await ctx.telegram.sendMessage({
+      chatId: ctx.chatId,
+      text: "Registration password updated. New subscribers will need the new password to register.",
+      parseMode: "HTML",
+    });
+    return;
+  }
+  ctx.setAwaitingNewPassword(ctx.chatId, true);
+  await sendView(ctx, buildPasswordPromptView());
+};
+
 const answerQuietly = async (
   telegram: TelegramClient,
   callbackQueryId: string,
   text: string
 ): Promise<void> => {
   await telegram.answerCallbackQuery({ callbackQueryId, text });
+};
+
+const handleAdminCallback = async (
+  action: Extract<
+    CommandCallbackAction,
+    { readonly kind: "subs" | "rmsub" | "rmsub_yes" | "pwd_cancel" }
+  >,
+  callbackQuery: TelegramCallbackQuery,
+  ctx: CommandContext
+): Promise<void> => {
+  if (!ctx.isAdmin) {
+    await answerQuietly(ctx.telegram, callbackQuery.id, "Admin only.");
+    return;
+  }
+
+  switch (action.kind) {
+    case "subs": {
+      await answerQuietly(
+        ctx.telegram,
+        callbackQuery.id,
+        "Subscribers refreshed"
+      );
+      await editCallbackView(ctx, callbackQuery, buildSubscribersView(ctx));
+      return;
+    }
+    case "rmsub": {
+      const target = ctx.repos.getReceiverById(action.userId);
+      if (target === null) {
+        await answerQuietly(
+          ctx.telegram,
+          callbackQuery.id,
+          "Subscriber not found"
+        );
+        await editCallbackView(ctx, callbackQuery, buildSubscribersView(ctx));
+        return;
+      }
+      await answerQuietly(
+        ctx.telegram,
+        callbackQuery.id,
+        `Confirm removing ${formatSubscriberLabel(target)}`
+      );
+      await editCallbackView(
+        ctx,
+        callbackQuery,
+        buildRemoveSubscriberConfirmView(target)
+      );
+      return;
+    }
+    case "rmsub_yes": {
+      const target = ctx.repos.getReceiverById(action.userId);
+      const removed = await removeSubscriberByAdmin(ctx, action.userId);
+      const label =
+        target === null ? String(action.userId) : formatSubscriberLabel(target);
+      await answerQuietly(
+        ctx.telegram,
+        callbackQuery.id,
+        removed ? `Removed ${label}` : "Subscriber already removed"
+      );
+      await editCallbackView(ctx, callbackQuery, buildSubscribersView(ctx));
+      return;
+    }
+    case "pwd_cancel": {
+      ctx.setAwaitingNewPassword(ctx.chatId, false);
+      await answerQuietly(ctx.telegram, callbackQuery.id, "Cancelled");
+      await editCallbackView(ctx, callbackQuery, {
+        html: "Password change cancelled.",
+        replyMarkup: { inline_keyboard: [] },
+      });
+      break;
+    }
+    default: {
+      break;
+    }
+  }
 };
 
 /**
@@ -540,6 +917,16 @@ export const handleCommandCallback = async (
   callbackQuery: TelegramCallbackQuery,
   ctx: CommandContext
 ): Promise<void> => {
+  if (
+    action.kind === "subs" ||
+    action.kind === "rmsub" ||
+    action.kind === "rmsub_yes" ||
+    action.kind === "pwd_cancel"
+  ) {
+    await handleAdminCallback(action, callbackQuery, ctx);
+    return;
+  }
+
   switch (action.kind) {
     case "status": {
       await answerQuietly(ctx.telegram, callbackQuery.id, "Status refreshed");
@@ -702,13 +1089,31 @@ export const handleOwnerCommand = async (
       await handleLeave(ctx);
       return true;
     }
+    case "subscribers":
+    case "receivers": {
+      if (!ctx.isAdmin) {
+        await sendAdminOnlyMessage(ctx);
+        return true;
+      }
+      await sendView(ctx, buildSubscribersView(ctx));
+      return true;
+    }
+    case "remove": {
+      await handleRemoveSubscriberCommand(ctx, args);
+      return true;
+    }
+    case "password":
+    case "setpassword": {
+      await handlePasswordCommand(ctx, args);
+      return true;
+    }
     case "start": {
       await ctx.telegram.sendMessage({
         chatId: ctx.chatId,
         text: `You are already registered!\n\n${buildHelpHtml()}`,
         isPreformattedHtml: true,
         parseMode: "HTML",
-        replyMarkup: buildMainReplyKeyboard(),
+        replyMarkup: buildMainReplyKeyboard(ctx.isAdmin),
       });
       return true;
     }
@@ -719,7 +1124,7 @@ export const handleOwnerCommand = async (
         text: buildHelpHtml(),
         isPreformattedHtml: true,
         parseMode: "HTML",
-        replyMarkup: buildMainReplyKeyboard(),
+        replyMarkup: buildMainReplyKeyboard(ctx.isAdmin),
       });
       return true;
     }

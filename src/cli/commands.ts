@@ -3,7 +3,13 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-import { readHubSecretIfExists, resolveConfig } from "../core/config.js";
+import {
+  getConfigFilePath,
+  loadConfigFile,
+  readHubSecretIfExists,
+  resolveConfig,
+  saveConfigFile,
+} from "../core/config.js";
 import { createValidationError } from "../core/errors.js";
 import { createLogger } from "../core/logger.js";
 import {
@@ -709,6 +715,102 @@ export const runReceiversCommand = async (
     default: {
       throw createValidationError(
         "Usage: pulsegram receivers <list|remove <id|@username>>"
+      );
+    }
+  }
+};
+
+export const runAdminCommand = (
+  argv: readonly string[],
+  globals: GlobalCliFlags
+): number => {
+  const parsed = parseArgs({
+    args: [...argv],
+    options: { ...GLOBAL_OPTIONS_SPEC },
+    allowPositionals: true,
+    strict: true,
+  });
+
+  const action = parsed.positionals.at(0) ?? "show";
+  const clientCfg = buildClientConfigFromGlobals(globals);
+  const config = resolveConfig(clientCfg, { requireAuth: false });
+  const envAdmin = process.env.PULSEGRAM_ADMIN_USER_ID?.trim();
+  const hasEnvAdmin = envAdmin !== undefined && envAdmin.length > 0;
+  const envOverrideNote = hasEnvAdmin
+    ? "\nNote: PULSEGRAM_ADMIN_USER_ID is set in your environment and takes precedence over config.json."
+    : "";
+
+  switch (action) {
+    case "show": {
+      let source: string | null = null;
+      if (hasEnvAdmin) {
+        source = "env";
+      } else if (config.adminUserId !== undefined) {
+        source = "config.json";
+      }
+      if (globals.json) {
+        printJson({
+          adminUserId: config.adminUserId ?? null,
+          source,
+        });
+      } else if (config.adminUserId === undefined) {
+        writeStdout(
+          "No bot admin configured. Run `pulsegram admin set <userId>` or set PULSEGRAM_ADMIN_USER_ID."
+        );
+      } else {
+        writeStdout(
+          `Bot admin user ID: ${String(config.adminUserId)} (source: ${source ?? "config"})`
+        );
+      }
+      return CLI_EXIT_OK;
+    }
+    case "set": {
+      const rawUserId = parsed.positionals.at(1);
+      const userId = parsePositiveIntFlag(rawUserId, "<userId>");
+      if (userId === undefined) {
+        throw createValidationError("Usage: pulsegram admin set <userId>");
+      }
+      const existing = loadConfigFile(config.dataDir);
+      const savedPath = saveConfigFile(config.dataDir, {
+        ...existing,
+        adminUserId: userId,
+      });
+      if (globals.json) {
+        printJson({ ok: true, adminUserId: userId, configPath: savedPath });
+      } else {
+        writeStdout(
+          `Set bot admin user ID to ${String(userId)} in ${savedPath}. Restart the daemon if running to apply.${envOverrideNote}`
+        );
+      }
+      return CLI_EXIT_OK;
+    }
+    case "clear": {
+      const configPath = getConfigFilePath(config.dataDir);
+      if (!existsSync(configPath)) {
+        if (globals.json) {
+          printJson({ ok: true, adminUserId: null, configPath: null });
+        } else {
+          writeStdout(
+            `No config.json found at ${configPath}; nothing to clear.${envOverrideNote}`
+          );
+        }
+        return CLI_EXIT_OK;
+      }
+      const existing = loadConfigFile(config.dataDir);
+      const { adminUserId: _removed, ...rest } = existing;
+      const savedPath = saveConfigFile(config.dataDir, rest);
+      if (globals.json) {
+        printJson({ ok: true, adminUserId: null, configPath: savedPath });
+      } else {
+        writeStdout(
+          `Cleared bot admin user ID in ${savedPath}. Restart the daemon if running to apply.${envOverrideNote}`
+        );
+      }
+      return CLI_EXIT_OK;
+    }
+    default: {
+      throw createValidationError(
+        "Usage: pulsegram admin <show|set <userId>|clear>"
       );
     }
   }

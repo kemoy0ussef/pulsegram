@@ -11,6 +11,7 @@ import { hasRegistrationPassword } from "../core/password.js";
 import { getDatabasePath, openPulsegramDatabase } from "../db/database.js";
 import { createRepositories } from "../db/repositories.js";
 import { probeHubHealth } from "../hub/lifecycle.js";
+import { REGISTRATION_PASSWORD_HASH_STATE_KEY } from "../hub/router.js";
 import { createHubHttpClient } from "../sdk/hub-client.js";
 import { TelegramClient } from "../telegram/client.js";
 import { buildClientConfigFromGlobals, GLOBAL_OPTIONS_SPEC } from "./args.js";
@@ -231,28 +232,16 @@ export const runDoctorCommand = async (
     config.apiBaseUrl,
     secrets
   );
-  const passwordCheck: DoctorCheck = hasRegistrationPassword(config)
-    ? {
-        name: "registration_password",
-        status: "ok",
-        detail:
-          config.registrationPassword === undefined
-            ? "Configured (hashed in config.json)"
-            : "Configured via PULSEGRAM_REGISTER_PASSWORD",
-      }
-    : {
-        name: "registration_password",
-        status: "fail",
-        detail:
-          "Missing registration password (run `pulsegram init` or set PULSEGRAM_REGISTER_PASSWORD)",
-      };
-
   let receiversCheck: DoctorCheck;
+  let hasDbPasswordHash = false;
   try {
     if (existsSync(getDatabasePath(config.dataDir))) {
       const db = openPulsegramDatabase(config.dataDir);
       try {
-        const count = createRepositories(db).countReceivers();
+        const repos = createRepositories(db);
+        const storedHash = repos.getState(REGISTRATION_PASSWORD_HASH_STATE_KEY);
+        hasDbPasswordHash = storedHash !== null && storedHash.length > 0;
+        const count = repos.countReceivers();
         receiversCheck =
           count > 0
             ? {
@@ -282,6 +271,31 @@ export const runDoctorCommand = async (
       name: "receivers",
       status: "fail",
       detail: `Failed to read receivers database: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+
+  let passwordCheck: DoctorCheck;
+  if (hasRegistrationPassword(config)) {
+    passwordCheck = {
+      name: "registration_password",
+      status: "ok",
+      detail:
+        config.registrationPassword === undefined
+          ? "Configured (hashed in config.json)"
+          : "Configured via PULSEGRAM_REGISTER_PASSWORD",
+    };
+  } else if (hasDbPasswordHash) {
+    passwordCheck = {
+      name: "registration_password",
+      status: "ok",
+      detail: "Configured (hashed in SQLite bot_state)",
+    };
+  } else {
+    passwordCheck = {
+      name: "registration_password",
+      status: "fail",
+      detail:
+        "Missing registration password (run `pulsegram init` or set PULSEGRAM_REGISTER_PASSWORD)",
     };
   }
 

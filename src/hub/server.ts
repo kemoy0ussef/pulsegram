@@ -54,7 +54,10 @@ import {
 import { removeDaemonPid, writeDaemonPid } from "./lifecycle.js";
 import { createTelegramPoller } from "./poller.js";
 import type { TelegramPoller } from "./poller.js";
-import { createUpdateRouter } from "./router.js";
+import {
+  createUpdateRouter,
+  REGISTRATION_PASSWORD_HASH_STATE_KEY,
+} from "./router.js";
 import type { UpdateRouter } from "./router.js";
 import {
   AlertLevelSchema,
@@ -77,6 +80,7 @@ export interface HubDaemonOptions {
   readonly pollTimeoutSeconds?: number | undefined;
   readonly sweeperIntervalMs?: number | undefined;
   readonly sseHeartbeatMs?: number | undefined;
+  readonly passwordEntryTtlMs?: number | undefined;
   readonly startPoller?: boolean | undefined;
 }
 
@@ -1586,11 +1590,6 @@ export const startHubDaemon = async (
   for (const secret of initialSecrets) {
     logger.addSecret(secret);
   }
-  if (!hasRegistrationPassword(config)) {
-    logger.warn(
-      "No registration password configured; self-registration via /start is disabled. Run `pulsegram init` or set PULSEGRAM_REGISTER_PASSWORD."
-    );
-  }
 
   const startedAtMs = Date.now();
   const database = openPulsegramDatabase(config.dataDir);
@@ -1601,11 +1600,23 @@ export const startHubDaemon = async (
     apiBaseUrl: config.apiBaseUrl,
   });
 
+  if (
+    !hasRegistrationPassword(config) &&
+    repos.getState(REGISTRATION_PASSWORD_HASH_STATE_KEY) === null
+  ) {
+    logger.warn(
+      "No registration password configured; self-registration via /start is disabled. Run `pulsegram init` or set PULSEGRAM_REGISTER_PASSWORD."
+    );
+  }
+
   const router = createUpdateRouter({
     registrationConfig: {
       registrationPassword: config.registrationPassword,
       registrationPasswordHash: config.registrationPasswordHash,
     },
+    adminUserId: config.adminUserId,
+    dataDir: config.dataDir,
+    passwordEntryTtlMs: options.passwordEntryTtlMs,
     startedAtMs,
     repos,
     telegram,

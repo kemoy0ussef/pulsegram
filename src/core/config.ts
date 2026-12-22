@@ -31,6 +31,7 @@ const POSITIVE_INT_REGEX = /^\d+$/u;
 const FileConfigSchema = z.object({
   botToken: z.string().min(1).optional(),
   registrationPasswordHash: z.string().min(1).optional(),
+  adminUserId: z.number().int().positive().optional(),
   hubHost: z.string().min(1).optional(),
   hubPort: z.number().int().min(1).max(65_535).optional(),
   hubUrl: z.url().optional(),
@@ -384,6 +385,14 @@ export const resolveConfig = (
     fileConfig.registrationPasswordHash
   );
 
+  const adminUserId =
+    parsePositiveInt(input.adminUserId, "adminUserId") ??
+    parsePositiveInt(
+      trimOrUndefined(mergedEnv.PULSEGRAM_ADMIN_USER_ID),
+      "PULSEGRAM_ADMIN_USER_ID"
+    ) ??
+    fileConfig.adminUserId;
+
   if (requireAuth) {
     assertRequiredAuth(botToken);
   }
@@ -402,6 +411,7 @@ export const resolveConfig = (
     botToken,
     registrationPassword,
     registrationPasswordHash,
+    adminUserId,
     ...hub,
     dataDir,
     apiBaseUrl,

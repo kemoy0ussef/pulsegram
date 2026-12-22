@@ -20,6 +20,12 @@ import type {
   PulsegramFileConfig,
   ResolvedPulsegramConfig,
 } from "../core/types.js";
+import { getDatabasePath, openPulsegramDatabase } from "../db/database.js";
+import { createRepositories } from "../db/repositories.js";
+import {
+  REGISTRATION_PASSWORD_BASE_FINGERPRINT_STATE_KEY,
+  REGISTRATION_PASSWORD_HASH_STATE_KEY,
+} from "../hub/router.js";
 import { TelegramClient } from "../telegram/client.js";
 import {
   buildClientConfigFromGlobals,
@@ -149,6 +155,27 @@ const resolveInitPassword = async (
   );
 };
 
+const resolveInitAdminUserId = async (
+  flagAdmin: string | undefined,
+  fallbackAdmin: number | undefined
+): Promise<number | undefined> => {
+  if (flagAdmin !== undefined) {
+    return parsePositiveIntFlag(flagAdmin, "--admin");
+  }
+  if (fallbackAdmin !== undefined) {
+    return fallbackAdmin;
+  }
+  if (process.stdin.isTTY) {
+    const raw = await promptLine(
+      "Optional admin Telegram user ID (press Enter to skip): "
+    );
+    if (raw.length > 0) {
+      return parsePositiveIntFlag(raw, "--admin");
+    }
+  }
+  return undefined;
+};
+
 const resolveInitConfig = (
   clientCfg: ReturnType<typeof buildClientConfigFromGlobals>,
   globals: GlobalCliFlags,
@@ -167,10 +194,16 @@ const resolveInitConfig = (
       globals.hubUrl ??
       process.env.PULSEGRAM_HUB_URL ??
       `http://${formatHostForUrl(fallbackHost)}:${String(fallbackPort)}`;
+    const rawEnvAdmin = process.env.PULSEGRAM_ADMIN_USER_ID?.trim();
+    const fallbackAdminUserId =
+      rawEnvAdmin !== undefined && rawEnvAdmin.length > 0
+        ? parsePositiveIntFlag(rawEnvAdmin, "PULSEGRAM_ADMIN_USER_ID")
+        : undefined;
     return {
       botToken: process.env.PULSEGRAM_BOT_TOKEN?.trim() ?? "",
       registrationPassword: process.env.PULSEGRAM_REGISTER_PASSWORD?.trim(),
       registrationPasswordHash: undefined,
+      adminUserId: fallbackAdminUserId,
       hubHost: fallbackHost,
       hubPort: fallbackPort,
       hubUrl: fallbackHubUrl,
@@ -192,6 +225,7 @@ export const runInitCommand = async (
       ...GLOBAL_OPTIONS_SPEC,
       token: { type: "string" },
       password: { type: "string" },
+      admin: { type: "string" },
       port: { type: "string" },
       force: { type: "boolean", default: false },
     },
@@ -221,6 +255,10 @@ export const runInitCommand = async (
     parsed.values.password,
     resolved.registrationPassword
   );
+  const adminUserId = await resolveInitAdminUserId(
+    parsed.values.admin,
+    resolved.adminUserId
+  );
 
   const telegram = new TelegramClient({
     botToken,
@@ -235,9 +273,21 @@ export const runInitCommand = async (
   const fileConfig: PulsegramFileConfig = {
     botToken,
     registrationPasswordHash,
+    ...(adminUserId === undefined ? {} : { adminUserId }),
     hubPort,
   };
   const savedPath = saveConfigFile(resolved.dataDir, fileConfig);
+
+  if (existsSync(getDatabasePath(resolved.dataDir))) {
+    const db = openPulsegramDatabase(resolved.dataDir);
+    try {
+      const repos = createRepositories(db);
+      repos.deleteState(REGISTRATION_PASSWORD_HASH_STATE_KEY);
+      repos.deleteState(REGISTRATION_PASSWORD_BASE_FINGERPRINT_STATE_KEY);
+    } finally {
+      db.close();
+    }
+  }
 
   const summary = {
     ok: true,
@@ -245,6 +295,7 @@ export const runInitCommand = async (
     botId: me.id,
     botUsername: me.username ?? null,
     passwordConfigured: true,
+    adminUserId: adminUserId ?? null,
     hubPort,
   };
 
@@ -253,13 +304,15 @@ export const runInitCommand = async (
   } else {
     const botLabel =
       me.username === undefined ? String(me.id) : `@${me.username}`;
-    writeStdout(
-      [
-        `Configured pulsegram for ${botLabel} with password-protected self-registration.`,
-        `Saved config to ${savedPath}`,
-        `Start the daemon with \`pulsegram daemon start\`, then have users send /start to ${botLabel} and enter the password.`,
-      ].join("\n")
-    );
+    const lines = [
+      `Configured pulsegram for ${botLabel} with password-protected self-registration.`,
+      ...(adminUserId === undefined
+        ? []
+        : [`Configured bot admin user ID: ${String(adminUserId)}`]),
+      `Saved config to ${savedPath}`,
+      `Start the daemon with \`pulsegram daemon start\`, then have users send /start to ${botLabel} and enter the password.`,
+    ];
+    writeStdout(lines.join("\n"));
   }
 
   return CLI_EXIT_OK;

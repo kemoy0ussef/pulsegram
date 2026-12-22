@@ -19,6 +19,7 @@ import {
 } from "./args.js";
 import type { GlobalCliFlags } from "./args.js";
 import {
+  runAdminCommand,
   runAskCommand,
   runCancelCommand,
   runDaemonCommand,
@@ -128,6 +129,9 @@ const dispatchCommand = async (
     }
     case "receivers": {
       return await runReceiversCommand(commandArgv, globals);
+    }
+    case "admin": {
+      return runAdminCommand(commandArgv, globals);
     }
     case "daemon": {
       return await runDaemonCommand(commandArgv, globals);

@@ -174,4 +174,60 @@ describe("config precedence and secret management", () => {
     expect(parsed.port).toBe("47821");
     expect(cfg.isLocalHub).toBe(true);
   });
+
+  it("resolves adminUserId with precedence: explicit > env > .env > config.json", () => {
+    const ws = makeWorkspace();
+    saveConfigFile(ws.dir, {
+      botToken: "111111111:FILE_TOKEN_AAAAAAAAAAAAAAAAAAAAAA",
+      adminUserId: 1001,
+    });
+
+    const fromFile = resolveConfig({ dataDir: ws.dir, env: {} });
+    expect(fromFile.adminUserId).toBe(1001);
+
+    writeFileSync(
+      path.join(ws.dir, ".env"),
+      "PULSEGRAM_ADMIN_USER_ID=2002\n",
+      "utf-8"
+    );
+    const fromDotEnv = resolveConfig(
+      { dataDir: ws.dir, loadDotEnv: true, env: {} },
+      { cwd: ws.dir }
+    );
+    expect(fromDotEnv.adminUserId).toBe(2002);
+
+    const fromEnv = resolveConfig(
+      {
+        dataDir: ws.dir,
+        loadDotEnv: true,
+        env: { PULSEGRAM_ADMIN_USER_ID: "3003" },
+      },
+      { cwd: ws.dir }
+    );
+    expect(fromEnv.adminUserId).toBe(3003);
+
+    const fromExplicit = resolveConfig({
+      dataDir: ws.dir,
+      adminUserId: 4004,
+      env: { PULSEGRAM_ADMIN_USER_ID: "3003" },
+    });
+    expect(fromExplicit.adminUserId).toBe(4004);
+  });
+
+  it("treats empty or whitespace PULSEGRAM_ADMIN_USER_ID as unset", () => {
+    const ws = makeWorkspace();
+    const cfgEmpty = resolveConfig({
+      dataDir: ws.dir,
+      botToken: "123456789:TEST_TOKEN_AAAAAAAAAAAAAAAAAAAAAA",
+      env: { PULSEGRAM_ADMIN_USER_ID: "" },
+    });
+    expect(cfgEmpty.adminUserId).toBeUndefined();
+
+    const cfgWhitespace = resolveConfig({
+      dataDir: ws.dir,
+      botToken: "123456789:TEST_TOKEN_AAAAAAAAAAAAAAAAAAAAAA",
+      env: { PULSEGRAM_ADMIN_USER_ID: "   " },
+    });
+    expect(cfgWhitespace.adminUserId).toBeUndefined();
+  });
 });

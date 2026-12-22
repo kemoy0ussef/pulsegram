@@ -234,6 +234,7 @@ Commands:
   delete      Delete a previously sent Telegram message
   cancel      Cancel a pending prompt (or "all")
   receivers   Manage registered receivers (list, remove)
+  admin       Configure the bot admin user ID (show, set, clear)
   daemon      Manage the local hub daemon (start, stop, status, restart)
   mcp         Start the stdio MCP server for AI assistants
   doctor      Run environment, config, Telegram API, receivers, and hub checks
@@ -262,6 +263,7 @@ const COMMAND_HELP: Readonly<Record<string, string>> = {
 Options:
   --token <botToken>     Telegram Bot API token from @BotFather
   --password <password>  Password users enter on /start to register (prompted if omitted)
+  --admin <userId>       Optional Telegram user ID of the bot admin
   --port <port>          Local hub daemon port (default 47821)
   --force                Overwrite existing config.json without prompting`,
 
@@ -343,6 +345,13 @@ Options:
 Subcommands:
   list                      List all registered receivers
   remove <id|@username>     Unregister a receiver and cancel their pending prompts`,
+
+  admin: `Usage: pulsegram admin <show|set <userId>|clear>
+
+Subcommands:
+  show                      Show the currently configured bot admin user ID
+  set <userId>              Set the Telegram user ID of the bot admin in config.json
+  clear                     Remove the configured bot admin from config.json`,
 
   daemon: `Usage: pulsegram daemon <start|stop|status|restart> [options]
 

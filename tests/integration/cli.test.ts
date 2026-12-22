@@ -1043,4 +1043,134 @@ describe("CLI integration", () => {
     expect(sent.deliveredVia).toBe("hub");
     expect(sent.chatId).toBe(OWNER_ID);
   });
+
+  it("supports setting, showing, and clearing bot admin via init --admin and admin CLI", async () => {
+    const ws = createTempWorkspace("pulsegram-cli-admin-");
+    workspaces.push(ws);
+
+    const initRes = await runCliProcess(
+      [
+        "init",
+        "--token",
+        mockServer.botToken,
+        "--password",
+        "admin-init-pass",
+        "--admin",
+        "123456789",
+        "--json",
+      ],
+      {
+        env: {
+          PULSEGRAM_DATA_DIR: ws.dir,
+          PULSEGRAM_API_BASE_URL: mockServer.baseUrl,
+        },
+      }
+    );
+    expect(initRes.code).toBe(0);
+    const initJson = z
+      .object({ ok: z.boolean(), adminUserId: z.number().nullable() })
+      .parse(JSON.parse(initRes.stdout));
+    expect(initJson.adminUserId).toBe(123_456_789);
+
+    const showRes = await runCliProcess(["admin", "show", "--json"], {
+      env: { PULSEGRAM_DATA_DIR: ws.dir },
+    });
+    expect(showRes.code).toBe(0);
+    const showJson = z
+      .object({
+        adminUserId: z.number().nullable(),
+        source: z.string().nullable(),
+      })
+      .parse(JSON.parse(showRes.stdout));
+    expect(showJson.adminUserId).toBe(123_456_789);
+    expect(showJson.source).toBe("config.json");
+
+    const setRes = await runCliProcess(
+      ["admin", "set", "987654321", "--json"],
+      {
+        env: { PULSEGRAM_DATA_DIR: ws.dir },
+      }
+    );
+    expect(setRes.code).toBe(0);
+    expect(
+      z.object({ adminUserId: z.number() }).parse(JSON.parse(setRes.stdout))
+        .adminUserId
+    ).toBe(987_654_321);
+
+    const clearRes = await runCliProcess(["admin", "clear", "--json"], {
+      env: { PULSEGRAM_DATA_DIR: ws.dir },
+    });
+    expect(clearRes.code).toBe(0);
+    expect(
+      z
+        .object({ adminUserId: z.number().nullable() })
+        .parse(JSON.parse(clearRes.stdout)).adminUserId
+    ).toBeNull();
+  });
+
+  it("clears bot_state password hash on init --force --password and allows empty PULSEGRAM_ADMIN_USER_ID", async () => {
+    const ws = createTempWorkspace("pulsegram-cli-init-pwd-");
+    workspaces.push(ws);
+
+    const daemon = await startHubDaemon({
+      config: resolveConfig({
+        botToken: mockServer.botToken,
+        registrationPassword: "old-pass",
+        adminUserId: OWNER_ID,
+        hubHost: "127.0.0.1",
+        dataDir: ws.dir,
+        apiBaseUrl: mockServer.baseUrl,
+        env: {},
+      }),
+      listenPort: 0,
+      logger: createLogger({ level: "silent" }),
+      pollTimeoutSeconds: 1,
+      sweeperIntervalMs: 50,
+      sseHeartbeatMs: 5000,
+    });
+    daemon.repos.setState("registration_password_hash", "scrypt$stale$hash");
+    daemon.repos.setState(
+      "registration_password_base_fingerprint",
+      "stale-fingerprint"
+    );
+    await daemon.close();
+
+    const initRes = await runCliProcess(
+      [
+        "init",
+        "--force",
+        "--token",
+        mockServer.botToken,
+        "--password",
+        "fresh-init-pass",
+        "--json",
+      ],
+      {
+        env: {
+          PULSEGRAM_DATA_DIR: ws.dir,
+          PULSEGRAM_API_BASE_URL: mockServer.baseUrl,
+          PULSEGRAM_ADMIN_USER_ID: "",
+        },
+      }
+    );
+    expect(initRes.code).toBe(0);
+
+    const restarted = await startHubDaemon({
+      config: resolveConfig({
+        dataDir: ws.dir,
+        apiBaseUrl: mockServer.baseUrl,
+        env: {},
+      }),
+      listenPort: 0,
+      logger: createLogger({ level: "silent" }),
+      pollTimeoutSeconds: 1,
+      sweeperIntervalMs: 50,
+      sseHeartbeatMs: 5000,
+    });
+    activeDaemons.push(restarted);
+    expect(restarted.repos.getState("registration_password_hash")).toBeNull();
+    expect(
+      restarted.repos.getState("registration_password_base_fingerprint")
+    ).toBeNull();
+  });
 });
