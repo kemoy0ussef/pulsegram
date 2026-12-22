@@ -13,4 +13,3 @@ coverage/
 hub.secret
 daemon.lock
 daemon.pid
-.agents/
