@@ -1184,7 +1184,10 @@ describe("Hub Daemon integration", () => {
         },
       });
     }
-    await waitForCondition(() => daemon.repos.getLastUpdateId() === 8104);
+    await waitForCondition(() => {
+      const rec = daemon.repos.getRegistrationAttempt(intruderId);
+      return rec !== null && rec.lockedUntilMs !== null;
+    });
     const attempt = daemon.repos.getRegistrationAttempt(intruderId);
     expect(attempt?.lockedUntilMs).not.toBeNull();
     expect(daemon.repos.isReceiverRegistered(intruderId)).toBe(false);
