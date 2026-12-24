@@ -10,7 +10,10 @@ import { redactSecrets } from "../core/logger.js";
 import { hasRegistrationPassword } from "../core/password.js";
 import { getDatabasePath, openPulsegramDatabase } from "../db/database.js";
 import { createRepositories } from "../db/repositories.js";
-import { probeHubHealth } from "../hub/lifecycle.js";
+import {
+  getHubHealthTimeoutMs,
+  probeHubHealthWithReason,
+} from "../hub/lifecycle.js";
 import { REGISTRATION_PASSWORD_HASH_STATE_KEY } from "../hub/router.js";
 import { createHubHttpClient } from "../sdk/hub-client.js";
 import { TelegramClient } from "../telegram/client.js";
@@ -139,14 +142,25 @@ const checkHubDaemon = async (
   config: ReturnType<typeof resolveConfig>,
   secrets: readonly string[]
 ): Promise<DoctorCheck> => {
-  const health = await probeHubHealth(config.hubUrl, 800);
-  if (health === null) {
+  const probe = await probeHubHealthWithReason(
+    config.hubUrl,
+    getHubHealthTimeoutMs(config.hubUrl)
+  );
+  if (!probe.ok) {
+    if (!config.isLocalHub) {
+      return {
+        name: "hub_daemon",
+        status: "fail",
+        detail: `Unreachable at ${config.hubUrl}: ${redactSecrets(probe.detail, secrets)}`,
+      };
+    }
     return {
       name: "hub_daemon",
       status: "warn",
       detail: `Not running at ${config.hubUrl} (will auto-spawn when needed)`,
     };
   }
+  const { health } = probe;
 
   const secret = config.hubSecret ?? readHubSecretIfExists(config.dataDir);
   if (secret === undefined) {

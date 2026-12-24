@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 
+import { isLocalUrl } from "../core/config.js";
 import { createHubUnavailableError } from "../core/errors.js";
 import type { ResolvedPulsegramConfig } from "../core/types.js";
 import { abortableSleep } from "../telegram/retry.js";
@@ -18,6 +19,14 @@ import { abortableSleep } from "../telegram/retry.js";
 const LOCK_FILENAME = "daemon.lock";
 const PID_FILENAME = "daemon.pid";
 const DEFAULT_LOCK_STALE_MS = 15_000;
+
+export const LOCAL_HUB_HEALTH_TIMEOUT_MS = 800;
+export const REMOTE_HUB_HEALTH_TIMEOUT_MS = 5000;
+
+export const getHubHealthTimeoutMs = (hubUrl: string): number =>
+  isLocalUrl(hubUrl)
+    ? LOCAL_HUB_HEALTH_TIMEOUT_MS
+    : REMOTE_HUB_HEALTH_TIMEOUT_MS;
 
 export interface DaemonLockInfo {
   readonly pid: number;
@@ -32,6 +41,25 @@ export interface HubHealthResponse {
   readonly uptimeMs: number;
   readonly pid: number;
 }
+
+export type HubHealthFailureReason =
+  | "timeout"
+  | "http_status"
+  | "invalid_body"
+  | "network_error";
+
+export type HubHealthProbeResult =
+  | {
+      readonly ok: true;
+      readonly health: HubHealthResponse;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: HubHealthFailureReason;
+      readonly detail: string;
+      readonly status?: number | undefined;
+      readonly cause?: unknown;
+    };
 
 export interface DaemonStatusInfo {
   readonly running: boolean;
@@ -69,37 +97,90 @@ export const isProcessAlive = (pid: number): boolean => {
   }
 };
 
-export const probeHubHealth = async (
+const isTimeoutLikeError = (error: unknown): boolean =>
+  error instanceof Error &&
+  (error.name === "TimeoutError" || error.name === "AbortError");
+
+export const probeHubHealthWithReason = async (
   hubUrl: string,
-  timeoutMs = 1500
-): Promise<HubHealthResponse | null> => {
+  timeoutMs: number = getHubHealthTimeoutMs(hubUrl)
+): Promise<HubHealthProbeResult> => {
+  let response: Response;
   try {
-    const response = await fetch(`${hubUrl.replace(/\/+$/u, "")}/v1/health`, {
+    response = await fetch(`${hubUrl.replace(/\/+$/u, "")}/v1/health`, {
       method: "GET",
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!response.ok) {
-      return null;
-    }
-    const raw: unknown = await response.json();
-    if (
-      isRecord(raw) &&
-      raw.ok === true &&
-      typeof raw.version === "string" &&
-      typeof raw.uptimeMs === "number" &&
-      typeof raw.pid === "number"
-    ) {
+  } catch (error) {
+    if (isTimeoutLikeError(error)) {
       return {
+        ok: false,
+        reason: "timeout",
+        detail: `Health check timed out after ${String(timeoutMs)}ms`,
+        cause: error,
+      };
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      reason: "network_error",
+      detail: `Network error: ${message}`,
+      cause: error,
+    };
+  }
+
+  if (!response.ok) {
+    return {
+      ok: false,
+      reason: "http_status",
+      status: response.status,
+      detail: `Health check returned HTTP ${String(response.status)}`,
+    };
+  }
+
+  let raw: unknown;
+  try {
+    raw = await response.json();
+  } catch (error) {
+    return {
+      ok: false,
+      reason: "invalid_body",
+      detail: "Health check returned invalid JSON",
+      cause: error,
+    };
+  }
+
+  if (
+    isRecord(raw) &&
+    raw.ok === true &&
+    typeof raw.version === "string" &&
+    typeof raw.uptimeMs === "number" &&
+    typeof raw.pid === "number"
+  ) {
+    return {
+      ok: true,
+      health: {
         ok: true,
         version: raw.version,
         uptimeMs: raw.uptimeMs,
         pid: raw.pid,
-      };
-    }
-    return null;
-  } catch {
-    return null;
+      },
+    };
   }
+
+  return {
+    ok: false,
+    reason: "invalid_body",
+    detail: "Health check response did not match expected schema",
+  };
+};
+
+export const probeHubHealth = async (
+  hubUrl: string,
+  timeoutMs?: number
+): Promise<HubHealthResponse | null> => {
+  const result = await probeHubHealthWithReason(hubUrl, timeoutMs);
+  return result.ok ? result.health : null;
 };
 
 export const readDaemonLock = (dataDir: string): DaemonLockInfo | null => {
@@ -215,7 +296,7 @@ export const acquireDaemonLock = async (
   }
 
   const existing = readDaemonLock(dataDir);
-  const health = await probeHubHealth(hubUrl, 800);
+  const health = await probeHubHealth(hubUrl, getHubHealthTimeoutMs(hubUrl));
   if (health !== null) {
     return false;
   }
@@ -263,7 +344,7 @@ const waitForHubReady = async (
   const checkLoop = async (
     delayMs: number
   ): Promise<HubHealthResponse | null> => {
-    const health = await probeHubHealth(hubUrl, 800);
+    const health = await probeHubHealth(hubUrl, getHubHealthTimeoutMs(hubUrl));
     if (health !== null) {
       return health;
     }
@@ -293,14 +374,20 @@ export const ensureDaemonRunning = async (
   config: ResolvedPulsegramConfig,
   options: EnsureDaemonOptions
 ): Promise<HubHealthResponse> => {
-  const existingHealth = await probeHubHealth(config.hubUrl, 1000);
-  if (existingHealth !== null) {
-    return existingHealth;
+  const existingProbe = await probeHubHealthWithReason(
+    config.hubUrl,
+    getHubHealthTimeoutMs(config.hubUrl)
+  );
+  if (existingProbe.ok) {
+    return existingProbe.health;
   }
 
   if (!config.isLocalHub) {
     throw createHubUnavailableError(
-      `Remote pulsegram hub at ${config.hubUrl} is unreachable.`
+      `Remote pulsegram hub at ${config.hubUrl} is unreachable (${existingProbe.detail}).`,
+      existingProbe.cause === undefined
+        ? undefined
+        : { cause: existingProbe.cause }
     );
   }
 
@@ -379,7 +466,8 @@ export const stopDaemon = async (
   config: Pick<ResolvedPulsegramConfig, "dataDir" | "hubUrl" | "hubSecret">,
   timeoutMs = 5000
 ): Promise<boolean> => {
-  const health = await probeHubHealth(config.hubUrl, 1000);
+  const probeTimeoutMs = getHubHealthTimeoutMs(config.hubUrl);
+  const health = await probeHubHealth(config.hubUrl, probeTimeoutMs);
   if (health === null) {
     removeDaemonPid(config.dataDir);
     releaseDaemonLock(config.dataDir);
@@ -403,7 +491,7 @@ export const stopDaemon = async (
 
   const deadline = Date.now() + timeoutMs;
   const waitStop = async (): Promise<boolean> => {
-    const check = await probeHubHealth(config.hubUrl, 500);
+    const check = await probeHubHealth(config.hubUrl, probeTimeoutMs);
     if (check === null) {
       return true;
     }

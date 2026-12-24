@@ -22,7 +22,11 @@ import type {
 } from "../core/types.js";
 import { getDatabasePath, openPulsegramDatabase } from "../db/database.js";
 import { createRepositories } from "../db/repositories.js";
-import { ensureDaemonRunning, probeHubHealth } from "../hub/lifecycle.js";
+import {
+  ensureDaemonRunning,
+  LOCAL_HUB_HEALTH_TIMEOUT_MS,
+  probeHubHealthWithReason,
+} from "../hub/lifecycle.js";
 import { TelegramClient } from "../telegram/client.js";
 import type { TelegramUploadInput } from "../telegram/client.js";
 import { createMessageHandle } from "./handle.js";
@@ -405,18 +409,28 @@ export const createClient = (
       );
     }
 
-    const health = await probeHubHealth(config.hubUrl, 800);
-    if (health !== null) {
+    // Remote hubs cannot be auto-spawned; skip the /v1/health pre-probe so
+    // every call saves a round-trip and surfaces the real request failure cause.
+    if (!config.isLocalHub) {
       return;
     }
 
-    if (autoSpawnDaemon && config.isLocalHub) {
+    const probe = await probeHubHealthWithReason(
+      config.hubUrl,
+      LOCAL_HUB_HEALTH_TIMEOUT_MS
+    );
+    if (probe.ok) {
+      return;
+    }
+
+    if (autoSpawnDaemon) {
       await ensureDaemonRunning(config, { cliEntryPath });
       return;
     }
 
     throw createHubUnavailableError(
-      `Pulsegram hub daemon at ${config.hubUrl} is unreachable.`
+      `Pulsegram hub daemon at ${config.hubUrl} is unreachable (${probe.detail}).`,
+      probe.cause === undefined ? undefined : { cause: probe.cause }
     );
   };
 

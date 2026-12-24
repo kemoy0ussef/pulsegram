@@ -7,6 +7,7 @@ export {
   getConfigFilePath,
   getHubSecretPath,
   isLocalHost,
+  isLocalUrl,
   loadConfigFile,
   parseDotEnv,
   readHubSecretIfExists,
@@ -93,14 +94,20 @@ export {
   acquireDaemonLock,
   ensureDaemonRunning,
   getDaemonStatus,
+  getHubHealthTimeoutMs,
+  LOCAL_HUB_HEALTH_TIMEOUT_MS,
   probeHubHealth,
+  probeHubHealthWithReason,
   releaseDaemonLock,
+  REMOTE_HUB_HEALTH_TIMEOUT_MS,
   stopDaemon,
 } from "./hub/lifecycle.js";
 export type {
   DaemonLockInfo,
   DaemonStatusInfo,
   EnsureDaemonOptions,
+  HubHealthFailureReason,
+  HubHealthProbeResult,
   HubHealthResponse,
 } from "./hub/lifecycle.js";
 export { startHubDaemon, PULSEGRAM_VERSION } from "./hub/server.js";

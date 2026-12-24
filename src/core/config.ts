@@ -275,7 +275,7 @@ export const isLocalHost = (host: string): boolean => {
   );
 };
 
-const isLocalUrl = (rawUrl: string): boolean => {
+export const isLocalUrl = (rawUrl: string): boolean => {
   try {
     const parsed = new URL(rawUrl);
     return isLocalHost(parsed.hostname);
