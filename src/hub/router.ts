@@ -191,7 +191,13 @@ export const createUpdateRouter = (
     events,
     logger,
   } = options;
-  const awaitingNewPasswordChats = new Map<number, number>();
+  const awaitingNewPasswordChats = new Map<
+    number,
+    {
+      readonly expiresAt: number;
+      readonly promptMessageId?: number | undefined;
+    }
+  >();
   const startupRegistrationFingerprint =
     computeRegistrationFingerprint(registrationConfig);
   const hasStartupPassword = hasRegistrationPassword(registrationConfig);
@@ -200,24 +206,127 @@ export const createUpdateRouter = (
   const isAdminUser = (userId: number): boolean =>
     adminUserId !== undefined && userId === adminUserId;
 
-  const isAwaitingNewPassword = (chatId: number): boolean => {
-    const expiresAt = awaitingNewPasswordChats.get(chatId);
-    if (expiresAt === undefined) {
+  const stripStaleButtons = async (
+    chatId: number,
+    messageId: number
+  ): Promise<void> => {
+    try {
+      await telegram.editMessageReplyMarkup({
+        chatId,
+        messageId,
+        replyMarkup: { inline_keyboard: [] },
+      });
+    } catch (error) {
+      if (!isMessageNotModifiedError(error)) {
+        logger.debug("Ignored error stripping stale inline buttons", {
+          messageId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  };
+
+  const closePasswordPromptOnTelegram = async (
+    chatId: number,
+    promptMessageId: number,
+    updatedHtml?: string
+  ): Promise<boolean> => {
+    if (updatedHtml === undefined) {
+      await stripStaleButtons(chatId, promptMessageId);
+      return true;
+    }
+    try {
+      await telegram.editMessageText({
+        chatId,
+        messageId: promptMessageId,
+        text: updatedHtml,
+        parseMode: "HTML",
+        isPreformattedHtml: true,
+        replyMarkup: { inline_keyboard: [] },
+      });
+      return true;
+    } catch (error) {
+      if (isMessageNotModifiedError(error)) {
+        return true;
+      }
+      logger.debug("Ignored error closing password prompt message", {
+        chatId,
+        messageId: promptMessageId,
+        error: error instanceof Error ? error.message : String(error),
+      });
       return false;
     }
-    if (Date.now() >= expiresAt) {
-      awaitingNewPasswordChats.delete(chatId);
+  };
+
+  const clearAwaitingNewPassword = async (
+    chatId: number,
+    clearOptions?: {
+      readonly updatedHtml?: string | undefined;
+      readonly skipEdit?: boolean | undefined;
+    }
+  ): Promise<boolean> => {
+    const existing = awaitingNewPasswordChats.get(chatId);
+    awaitingNewPasswordChats.delete(chatId);
+    if (
+      existing?.promptMessageId === undefined ||
+      clearOptions?.skipEdit === true
+    ) {
+      return false;
+    }
+    return await closePasswordPromptOnTelegram(
+      chatId,
+      existing.promptMessageId,
+      clearOptions?.updatedHtml
+    );
+  };
+
+  const startAwaitingNewPassword = (
+    chatId: number,
+    promptMessageId?: number
+  ): void => {
+    awaitingNewPasswordChats.set(chatId, {
+      expiresAt: Date.now() + passwordEntryTtlMs,
+      promptMessageId,
+    });
+  };
+
+  const isAwaitingNewPassword = async (chatId: number): Promise<boolean> => {
+    const existing = awaitingNewPasswordChats.get(chatId);
+    if (existing === undefined) {
+      return false;
+    }
+    if (Date.now() >= existing.expiresAt) {
+      await clearAwaitingNewPassword(chatId, {
+        updatedHtml: "Password change expired.",
+      });
       return false;
     }
     return true;
   };
 
-  const setAwaitingNewPassword = (chatId: number, awaiting: boolean): void => {
-    if (awaiting) {
-      awaitingNewPasswordChats.set(chatId, Date.now() + passwordEntryTtlMs);
-    } else {
-      awaitingNewPasswordChats.delete(chatId);
+  const consumeMatchingPasswordPrompt = async (
+    chatId: number,
+    callbackMessageId?: number
+  ): Promise<boolean> => {
+    const existing = awaitingNewPasswordChats.get(chatId);
+    if (existing === undefined) {
+      return false;
     }
+    if (Date.now() >= existing.expiresAt) {
+      await clearAwaitingNewPassword(chatId, {
+        updatedHtml: "Password change expired.",
+      });
+      return false;
+    }
+    if (
+      existing.promptMessageId !== undefined &&
+      callbackMessageId !== undefined &&
+      existing.promptMessageId !== callbackMessageId
+    ) {
+      return false;
+    }
+    awaitingNewPasswordChats.delete(chatId);
+    return true;
   };
 
   const getEffectiveRegistrationConfig = (): Pick<
@@ -276,26 +385,6 @@ export const createUpdateRouter = (
     );
     passwordUpdatedInProcess = true;
     logger.info("Registration password updated by bot admin");
-  };
-
-  const stripStaleButtons = async (
-    chatId: number,
-    messageId: number
-  ): Promise<void> => {
-    try {
-      await telegram.editMessageReplyMarkup({
-        chatId,
-        messageId,
-        replyMarkup: { inline_keyboard: [] },
-      });
-    } catch (error) {
-      if (!isMessageNotModifiedError(error)) {
-        logger.debug("Ignored error stripping stale inline buttons", {
-          messageId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
   };
 
   const tryDeletePasswordMessage = async (
@@ -536,7 +625,10 @@ export const createUpdateRouter = (
         markPromptCancelledOnTelegram: async (prompt) => {
           await markPromptClosedOnTelegram(prompt, "<b>Cancelled</b>");
         },
-        setAwaitingNewPassword,
+        startAwaitingNewPassword,
+        clearAwaitingNewPassword,
+        consumeMatchingPasswordPrompt,
+        stripStaleButtons,
         updateRegistrationPassword,
         tryDeletePasswordMessage,
       });
@@ -694,7 +786,7 @@ export const createUpdateRouter = (
     userId: number,
     text: string
   ): Promise<boolean> => {
-    if (!isAdminUser(userId) || !isAwaitingNewPassword(userId)) {
+    if (!isAdminUser(userId) || !(await isAwaitingNewPassword(userId))) {
       return false;
     }
 
@@ -714,17 +806,29 @@ export const createUpdateRouter = (
       parsedCommand.cmd === "cancel" &&
       parsedCommand.args.trim().length === 0
     ) {
-      setAwaitingNewPassword(userId, false);
-      await telegram.sendMessage({
-        chatId: msg.chat.id,
-        text: "Password change cancelled.",
-        parseMode: "HTML",
+      const edited = await clearAwaitingNewPassword(userId, {
+        updatedHtml: "Password change cancelled.",
       });
+      if (!edited) {
+        await telegram.sendMessage({
+          chatId: msg.chat.id,
+          text: "Password change cancelled.",
+          parseMode: "HTML",
+        });
+      }
       return true;
     }
 
     if (isKnownOwnerCommand(text)) {
-      setAwaitingNewPassword(userId, false);
+      const isPasswordCommand =
+        parsedCommand !== null &&
+        (parsedCommand.cmd === "password" ||
+          parsedCommand.cmd === "setpassword");
+      if (!isPasswordCommand) {
+        await clearAwaitingNewPassword(userId, {
+          updatedHtml: "Password change cancelled.",
+        });
+      }
       return false;
     }
 
@@ -739,7 +843,9 @@ export const createUpdateRouter = (
       return true;
     }
     updateRegistrationPassword(trimmed);
-    setAwaitingNewPassword(userId, false);
+    await clearAwaitingNewPassword(userId, {
+      updatedHtml: "<b>Change Registration Password</b>\nPassword updated.",
+    });
     await telegram.sendMessage({
       chatId: msg.chat.id,
       text: "Registration password updated. New subscribers will need the new password to register.",
@@ -786,7 +892,10 @@ export const createUpdateRouter = (
         markPromptCancelledOnTelegram: async (prompt) => {
           await markPromptClosedOnTelegram(prompt, "<b>Cancelled</b>");
         },
-        setAwaitingNewPassword,
+        startAwaitingNewPassword,
+        clearAwaitingNewPassword,
+        consumeMatchingPasswordPrompt,
+        stripStaleButtons,
         updateRegistrationPassword,
         tryDeletePasswordMessage,
       });

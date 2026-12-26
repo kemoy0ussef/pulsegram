@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { PulsegramError } from "../../src/core/errors.js";
+import { buildMainReplyKeyboard } from "../../src/hub/commands.js";
 import {
   buildInlineKeyboard,
   decodeCallbackData,
@@ -98,5 +99,30 @@ describe("callback_data codec", () => {
     expect(() => encodeCommandCallback({ kind: "rmsub", userId: 0 })).toThrow(
       PulsegramError
     );
+  });
+
+  it("builds main reply keyboard without is_persistent: true while preserving resize_keyboard and buttons", () => {
+    const regular = buildMainReplyKeyboard(false);
+    expect(regular.is_persistent).not.toBe(true);
+    expect(regular.resize_keyboard).toBe(true);
+    expect(regular.input_field_placeholder).toBe(
+      "Choose a command or reply..."
+    );
+    expect(regular.keyboard).toEqual([
+      [{ text: "📊 Status" }, { text: "📋 Pending" }],
+      [{ text: "🔕 Mute" }, { text: "🔔 Unmute" }],
+      [{ text: "🕘 History" }, { text: "🚪 Leave" }],
+    ]);
+
+    const admin = buildMainReplyKeyboard(true);
+    expect(admin.is_persistent).not.toBe(true);
+    expect(admin.resize_keyboard).toBe(true);
+    expect(admin.input_field_placeholder).toBe("Choose a command or reply...");
+    expect(admin.keyboard).toEqual([
+      [{ text: "📊 Status" }, { text: "📋 Pending" }],
+      [{ text: "🔕 Mute" }, { text: "🔔 Unmute" }],
+      [{ text: "🕘 History" }, { text: "🚪 Leave" }],
+      [{ text: "👥 Subscribers" }, { text: "🔑 Password" }],
+    ]);
   });
 });

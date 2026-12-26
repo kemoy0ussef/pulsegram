@@ -83,7 +83,6 @@ export const buildMainReplyKeyboard = (
   }
   return {
     keyboard,
-    is_persistent: true,
     resize_keyboard: true,
     input_field_placeholder: "Choose a command or reply...",
   };
@@ -148,7 +147,25 @@ export interface CommandContext {
   readonly markPromptCancelledOnTelegram: (
     prompt: PromptRecord
   ) => Promise<void>;
-  readonly setAwaitingNewPassword: (chatId: number, awaiting: boolean) => void;
+  readonly startAwaitingNewPassword: (
+    chatId: number,
+    promptMessageId?: number
+  ) => void;
+  readonly clearAwaitingNewPassword: (
+    chatId: number,
+    options?: {
+      readonly updatedHtml?: string | undefined;
+      readonly skipEdit?: boolean | undefined;
+    }
+  ) => Promise<boolean>;
+  readonly consumeMatchingPasswordPrompt: (
+    chatId: number,
+    callbackMessageId?: number
+  ) => Promise<boolean>;
+  readonly stripStaleButtons: (
+    chatId: number,
+    messageId: number
+  ) => Promise<void>;
   readonly updateRegistrationPassword: (newPassword: string) => void;
   readonly tryDeletePasswordMessage: (
     chatId: number,
@@ -534,14 +551,15 @@ const buildPasswordPromptView = (): CommandView => ({
 const sendView = async (
   ctx: CommandContext,
   view: CommandView
-): Promise<void> => {
-  await ctx.telegram.sendMessage({
+): Promise<number | undefined> => {
+  const sent = await ctx.telegram.sendMessage({
     chatId: ctx.chatId,
     text: view.html,
     isPreformattedHtml: true,
     parseMode: "HTML",
     replyMarkup: view.replyMarkup,
   });
+  return sent.at(-1)?.message_id;
 };
 
 const editCallbackView = async (
@@ -701,7 +719,9 @@ const handleHistory = async (
 };
 
 const performReceiverLeave = async (ctx: CommandContext): Promise<void> => {
-  ctx.setAwaitingNewPassword(ctx.chatId, false);
+  await ctx.clearAwaitingNewPassword(ctx.chatId, {
+    updatedHtml: "Password change cancelled.",
+  });
   const result = ctx.repos.removeReceiver(ctx.chatId);
   await Promise.all(
     result.cancelledPrompts.map(async (prompt) => {
@@ -728,7 +748,9 @@ const removeSubscriberByAdmin = async (
   ctx: CommandContext,
   targetUserId: number
 ): Promise<boolean> => {
-  ctx.setAwaitingNewPassword(targetUserId, false);
+  await ctx.clearAwaitingNewPassword(targetUserId, {
+    updatedHtml: "Password change cancelled.",
+  });
   const result = ctx.repos.removeReceiver(targetUserId);
   ctx.repos.clearRegistrationAttempt(targetUserId);
   await Promise.all(
@@ -814,8 +836,10 @@ const handlePasswordCommand = async (
     if (ctx.messageId !== undefined) {
       await ctx.tryDeletePasswordMessage(ctx.chatId, ctx.messageId);
     }
-    ctx.setAwaitingNewPassword(ctx.chatId, false);
     ctx.updateRegistrationPassword(newPassword);
+    await ctx.clearAwaitingNewPassword(ctx.chatId, {
+      updatedHtml: "<b>Change Registration Password</b>\nPassword updated.",
+    });
     await ctx.telegram.sendMessage({
       chatId: ctx.chatId,
       text: "Registration password updated. New subscribers will need the new password to register.",
@@ -823,8 +847,11 @@ const handlePasswordCommand = async (
     });
     return;
   }
-  ctx.setAwaitingNewPassword(ctx.chatId, true);
-  await sendView(ctx, buildPasswordPromptView());
+  await ctx.clearAwaitingNewPassword(ctx.chatId, {
+    updatedHtml: "Password change cancelled.",
+  });
+  const promptMessageId = await sendView(ctx, buildPasswordPromptView());
+  ctx.startAwaitingNewPassword(ctx.chatId, promptMessageId);
 };
 
 const answerQuietly = async (
@@ -895,7 +922,24 @@ const handleAdminCallback = async (
       return;
     }
     case "pwd_cancel": {
-      ctx.setAwaitingNewPassword(ctx.chatId, false);
+      const matched = await ctx.consumeMatchingPasswordPrompt(
+        ctx.chatId,
+        callbackQuery.message?.message_id
+      );
+      if (!matched) {
+        await answerQuietly(
+          ctx.telegram,
+          callbackQuery.id,
+          "This prompt is already closed."
+        );
+        if (callbackQuery.message !== undefined) {
+          await ctx.stripStaleButtons(
+            callbackQuery.message.chat.id,
+            callbackQuery.message.message_id
+          );
+        }
+        return;
+      }
       await answerQuietly(ctx.telegram, callbackQuery.id, "Cancelled");
       await editCallbackView(ctx, callbackQuery, {
         html: "Password change cancelled.",

@@ -1827,7 +1827,7 @@ describe("Hub Daemon integration", () => {
       () =>
         mockServer.calls.some(
           (c) =>
-            c.method === "sendMessage" &&
+            c.method === "editMessageText" &&
             typeof c.body?.text === "string" &&
             c.body.text.includes("Password change cancelled.")
         ),
@@ -2047,5 +2047,334 @@ describe("Hub Daemon integration", () => {
       3000,
       "changed env password accepted on restart"
     );
+  });
+
+  it("closes tracked password prompt on completion, /cancel, command interrupt, and guards stale pwd_cancel callbacks", async () => {
+    const { daemon } = await startTestDaemon(undefined, {
+      adminUserId: OWNER_ID,
+      passwordEntryTtlMs: 30_000,
+    });
+
+    const pushMsg = (updateId: number, userId: number, text: string): void => {
+      mockServer.pushUpdate({
+        update_id: updateId,
+        message: {
+          message_id: updateId,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: userId, type: "private" },
+          from: {
+            id: userId,
+            is_bot: false,
+            first_name: userId === OWNER_ID ? "Owner" : "User",
+          },
+          text,
+        },
+      });
+    };
+
+    const pushPwdCancelCb = (updateId: number, messageId: number): void => {
+      mockServer.pushUpdate({
+        update_id: updateId,
+        callback_query: {
+          id: `cb_${String(updateId)}`,
+          from: { id: OWNER_ID, is_bot: false, first_name: "Owner" },
+          data: "pgcmd:pwd_cancel",
+          message: {
+            message_id: messageId,
+            date: Math.floor(Date.now() / 1000),
+            chat: { id: OWNER_ID, type: "private" },
+          },
+        },
+      });
+    };
+
+    const getSendLikeCalls = () =>
+      mockServer.calls.filter(
+        (c) =>
+          c.method === "sendMessage" ||
+          c.method === "sendPhoto" ||
+          c.method === "sendDocument"
+      );
+
+    const openPasswordPrompt = async (
+      updateId: number,
+      text: string
+    ): Promise<number> => {
+      const beforeCount = getSendLikeCalls().filter(
+        (c) =>
+          typeof c.body?.text === "string" &&
+          c.body.text.includes("Change Registration Password")
+      ).length;
+      pushMsg(updateId, OWNER_ID, text);
+      await waitForCondition(
+        () =>
+          getSendLikeCalls().filter(
+            (c) =>
+              typeof c.body?.text === "string" &&
+              c.body.text.includes("Change Registration Password")
+          ).length > beforeCount,
+        3000,
+        `password prompt ${String(updateId)}`
+      );
+      const sendCalls = getSendLikeCalls();
+      let seen = 0;
+      for (let i = 0; i < sendCalls.length; i += 1) {
+        const call = sendCalls[i];
+        if (
+          typeof call?.body?.text === "string" &&
+          call.body.text.includes("Change Registration Password")
+        ) {
+          seen += 1;
+          if (seen === beforeCount + 1) {
+            return 100 + i;
+          }
+        }
+      }
+      throw new Error("Could not locate sent password prompt message ID");
+    };
+
+    // 1. Active pwd_cancel clears state, answers "Cancelled", and edits prompt with empty keyboard
+    const prompt1Id = await openPasswordPrompt(9901, "🔑 Password");
+    pushPwdCancelCb(9902, prompt1Id);
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "editMessageText" &&
+            c.body?.message_id === prompt1Id &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("Password change cancelled.")
+        ),
+      3000,
+      "active pwd_cancel edit"
+    );
+
+    const activeCancelAnswer = mockServer.calls.find(
+      (c) =>
+        c.method === "answerCallbackQuery" &&
+        c.body?.callback_query_id === "cb_9902"
+    );
+    expect(activeCancelAnswer?.body?.text).toBe("Cancelled");
+
+    const activeCancelEdit = mockServer.calls.find(
+      (c) =>
+        c.method === "editMessageText" &&
+        c.body?.message_id === prompt1Id &&
+        typeof c.body?.text === "string" &&
+        c.body.text.includes("Password change cancelled.")
+    );
+    expect(activeCancelEdit?.body?.reply_markup).toEqual({
+      inline_keyboard: [],
+    });
+
+    // 2. Opening a second prompt closes the first; stale pwd_cancel on superseded prompt is guarded
+    const prompt2Id = await openPasswordPrompt(9903, "🔑 Password");
+    const prompt3Id = await openPasswordPrompt(9904, "🔑 Password");
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "editMessageText" &&
+            c.body?.message_id === prompt2Id &&
+            isPlainRecord(c.body?.reply_markup) &&
+            Array.isArray(c.body.reply_markup.inline_keyboard) &&
+            c.body.reply_markup.inline_keyboard.length === 0
+        ),
+      3000,
+      "superseded prompt2 closed"
+    );
+
+    // Tapping stale Cancel on superseded prompt2Id while prompt3Id is active must NOT cancel prompt3Id
+    pushPwdCancelCb(9905, prompt2Id);
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "editMessageReplyMarkup" &&
+            c.body?.message_id === prompt2Id
+        ),
+      3000,
+      "stale superseded pwd_cancel stripped"
+    );
+    const supersededAnswer = mockServer.calls.find(
+      (c) =>
+        c.method === "answerCallbackQuery" &&
+        c.body?.callback_query_id === "cb_9905"
+    );
+    expect(supersededAnswer?.body?.text).toBe("This prompt is already closed.");
+
+    // Complete password change against active prompt3Id
+    const rotatedPass = "fresh-secret-2026";
+    pushMsg(9906, OWNER_ID, rotatedPass);
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "editMessageText" &&
+            c.body?.message_id === prompt3Id &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("Password updated.")
+        ),
+      3000,
+      "completed password prompt edit"
+    );
+    expect(
+      mockServer.calls.some(
+        (c) =>
+          c.method === "deleteMessage" &&
+          c.body?.chat_id === OWNER_ID &&
+          c.body?.message_id === 9906
+      )
+    ).toBe(true);
+    const completedEdit = mockServer.calls.find(
+      (c) =>
+        c.method === "editMessageText" &&
+        c.body?.message_id === prompt3Id &&
+        typeof c.body?.text === "string" &&
+        c.body.text.includes("Password updated.")
+    );
+    expect(completedEdit?.body?.reply_markup).toEqual({
+      inline_keyboard: [],
+    });
+
+    // Stale pwd_cancel on completed prompt3Id must NOT overwrite text to "Password change cancelled."
+    const editsBeforeStaleCancel = mockServer.calls.filter(
+      (c) => c.method === "editMessageText" && c.body?.message_id === prompt3Id
+    ).length;
+    pushPwdCancelCb(9907, prompt3Id);
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "editMessageReplyMarkup" &&
+            c.body?.message_id === prompt3Id
+        ),
+      3000,
+      "stale completed pwd_cancel stripped"
+    );
+    const staleAfterSaveAnswer = mockServer.calls.find(
+      (c) =>
+        c.method === "answerCallbackQuery" &&
+        c.body?.callback_query_id === "cb_9907"
+    );
+    expect(staleAfterSaveAnswer?.body?.text).toBe(
+      "This prompt is already closed."
+    );
+    expect(
+      mockServer.calls.filter(
+        (c) =>
+          c.method === "editMessageText" && c.body?.message_id === prompt3Id
+      ).length
+    ).toBe(editsBeforeStaleCancel);
+
+    // New password remains active
+    const regUser = 42_301;
+    pushMsg(9908, regUser, `/start ${rotatedPass}`);
+    await waitForCondition(
+      () => daemon.repos.isReceiverRegistered(regUser),
+      3000,
+      "new password active after stale cancel"
+    );
+
+    // 3. Interrupting with another owner command (/status) closes the tracked prompt
+    const prompt4Id = await openPasswordPrompt(9909, "/password");
+    pushMsg(9910, OWNER_ID, "/status");
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "editMessageText" &&
+            c.body?.message_id === prompt4Id &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("Password change cancelled.")
+        ),
+      3000,
+      "interrupted password prompt closed"
+    );
+    const interruptEdit = mockServer.calls.find(
+      (c) =>
+        c.method === "editMessageText" &&
+        c.body?.message_id === prompt4Id &&
+        typeof c.body?.text === "string" &&
+        c.body.text.includes("Password change cancelled.")
+    );
+    expect(interruptEdit?.body?.reply_markup).toEqual({
+      inline_keyboard: [],
+    });
+  });
+
+  it("guards expired password prompt pwd_cancel callback and strips stale button", async () => {
+    await startTestDaemon(undefined, {
+      adminUserId: OWNER_ID,
+      passwordEntryTtlMs: 120,
+    });
+
+    const countSentMessages = (): number =>
+      mockServer.calls.filter(
+        (c) =>
+          c.method === "sendMessage" ||
+          c.method === "sendPhoto" ||
+          c.method === "sendDocument"
+      ).length;
+
+    const before = countSentMessages();
+    const promptId = 100 + before;
+    mockServer.pushUpdate({
+      update_id: 9951,
+      message: {
+        message_id: 9951,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: OWNER_ID, type: "private" },
+        from: { id: OWNER_ID, is_bot: false, first_name: "Owner" },
+        text: "/password",
+      },
+    });
+    await waitForCondition(
+      () => countSentMessages() > before,
+      3000,
+      "expired test password prompt sent"
+    );
+
+    await abortableSleep(180);
+
+    mockServer.pushUpdate({
+      update_id: 9952,
+      callback_query: {
+        id: "cb_9952",
+        from: { id: OWNER_ID, is_bot: false, first_name: "Owner" },
+        data: "pgcmd:pwd_cancel",
+        message: {
+          message_id: promptId,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: OWNER_ID, type: "private" },
+        },
+      },
+    });
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "editMessageReplyMarkup" &&
+            c.body?.message_id === promptId
+        ),
+      3000,
+      "expired pwd_cancel stripped"
+    );
+
+    const expiredAnswer = mockServer.calls.find(
+      (c) =>
+        c.method === "answerCallbackQuery" &&
+        c.body?.callback_query_id === "cb_9952"
+    );
+    expect(expiredAnswer?.body?.text).toBe("This prompt is already closed.");
+    expect(
+      mockServer.calls.some(
+        (c) =>
+          c.method === "editMessageText" &&
+          c.body?.message_id === promptId &&
+          typeof c.body?.text === "string" &&
+          c.body.text.includes("Password change cancelled.")
+      )
+    ).toBe(false);
   });
 });
