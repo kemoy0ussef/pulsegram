@@ -151,6 +151,140 @@ if (existing.length > 0) {
 }
 ```
 
+### Custom Bot Logic & Extensions
+
+Build full custom Telegram bots—with custom persistent menu buttons, slash commands, inline actions, lifecycle stage messages, flexible onboarding, multi-step interactive flows (`ctx.ask`), and SQLite-backed per-user state (`ctx.state`)—while keeping 100% backward compatibility with the standard hub when no extension is configured.
+
+Define your bot logic **once** and run it in any of three ways:
+
+1. **In-process embedded daemon:** `createBot({ ... }).start()` (or pass a `defineBot()` / `BotExtension` to `startHubDaemon({ config, extension })`).
+2. **Remote attachment to a standalone hub daemon:** `bot.connect({ hubUrl, hubSecret })` or `client.attachBot(bot, options)` — streams invocations and aborts over SSE with automatic exponential-backoff reconnect, guards against conflicting static extensions with **HTTP 409**, and restores vanilla hub behavior cleanly on `disconnect()`.
+3. **Standalone CLI module loading:** `pulsegram daemon start --extension ./my-bot.mjs` (or set `PULSEGRAM_BOT_EXTENSION`). Supports default exports, named `extension` / `bot` exports, `defineBot()` builders, and sync/async factory functions.
+
+```ts
+import { createBot, defineBot, inlineButton } from "pulsegram";
+
+const supportBot = defineBot()
+  // 1. Flexible registration ("open" or "password") with pre-registration hooks
+  .registration({
+    mode: "open",
+    beforeRegister: async (ctx) => {
+      const ans = await ctx.ask("What is your team name?", {
+        timeoutMs: 60_000,
+        validate: (r) =>
+          (r.text?.trim().length ?? 0) >= 2 ? true : "Enter at least 2 chars.",
+      });
+      if (ans.status !== "answered" || !ans.matched) {
+        return { action: "deny", message: "Onboarding cancelled." };
+      }
+      await ctx.state.set("team", ans.text?.trim());
+      return { action: "allow" };
+    },
+    beforeFinalizeRegister: async () => ({ action: "allow" }),
+  })
+
+  // 2. Lifecycle stage hooks ("replace" | "before" | "after"):
+  //    beforeRegisterPrompt, unregisteredMessage, invalidPassword,
+  //    passwordLockout, afterRegister, alreadyRegistered,
+  //    help, leave, removedByAdmin, unknownCommand
+  .stage("afterRegister", {
+    mode: "replace",
+    message: async (ctx) => {
+      const team = await ctx.state.get("team");
+      return {
+        text: `Welcome to ${String(team ?? "Pulsegram")}!`,
+        inlineButtons: [
+          [
+            inlineButton.action("Quick Tour", "tour", "start"),
+            inlineButton.url(
+              "Docs",
+              "https://github.com/kemoy0ussef/pulsegram"
+            ),
+          ],
+        ],
+      };
+    },
+  })
+
+  // 3. Customize built-in reply keyboard (hide, rename, custom layout, unregisteredKeyboard)
+  .keyboard({
+    hideBuiltins: ["mute"],
+    builtinLabels: { leave: "Exit" },
+    inputFieldPlaceholder: "Choose an action or type a command...",
+  })
+
+  // 4. Custom persistent menu buttons (static or async visibility, placement, row, order)
+  .menuButton({
+    id: "new_ticket",
+    label: "New Ticket",
+    placement: "top",
+    row: 0,
+    order: 0,
+    visibility: async (ctx) => (await ctx.state.get("team")) !== undefined,
+    concurrency: "cancel-previous", // "cancel-previous" | "ignore" | "parallel"
+    handler: async (ctx) => {
+      // Multi-step interactive flow (non-blocking: never deadlocks the poller)
+      const subject = await ctx.ask("Ticket subject?", { timeoutMs: 120_000 });
+      if (subject.status !== "answered") return;
+      await ctx.state.set("lastTicket", subject.text);
+      await ctx.reply({
+        text: `Created ticket: ${subject.text ?? ""}`,
+        inlineButtons: [[inlineButton.action("Close", "close_ticket", "t-1")]],
+      });
+    },
+  })
+
+  // 5. Custom slash commands (showInMenu syncs to Telegram setMyCommands)
+  .command(
+    "me",
+    {
+      description: "Show saved profile",
+      access: "registered",
+      showInMenu: true,
+    },
+    async (ctx) => {
+      const all = await ctx.state.getAll(); // get / set / delete / getAll / clear
+      await ctx.reply(`State: ${JSON.stringify(all)}`);
+    }
+  )
+
+  // 6. Reusable custom inline actions (pgext: callback namespace)
+  //    Also usable on outbound client.send / broadcast / sendFile / editMessage via inlineButtons
+  .action("close_ticket", async (ctx) => {
+    await ctx.answer(`Closed ${ctx.payload ?? ""}`);
+    await ctx.clearButtons();
+    await ctx.edit(`Ticket ${ctx.payload ?? ""} closed.`);
+  })
+
+  // 7. Middleware, fallback onMessage, error boundary, and copy overrides
+  .use(async (ctx, next) => {
+    ctx.logger.debug("Handling update", { chatId: ctx.chatId });
+    await next();
+  })
+  .onMessage(async (ctx) => {
+    await ctx.reply(`Received: ${ctx.text}`);
+  })
+  .onError(async (error, ctx) => {
+    ctx.logger.error("Bot handler failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  })
+  .copy({
+    toasts: { cancelled: "Cancelled" },
+  });
+
+// Run in-process with an embedded hub daemon:
+const app = createBot({ defaultSource: "support", extension: supportBot });
+const running = await app.start();
+// Later: await running.stop();
+
+// Or attach remotely to an already-running hub daemon:
+// const connected = await app.connect({ hubUrl: "http://127.0.0.1:47821", hubSecret: "..." });
+// Or via an existing PulsegramClient:
+// const attached = await pg.attachBot(supportBot);
+// Later: await connected.disconnect();
+```
+
 ---
 
 ## CLI Reference
@@ -161,7 +295,7 @@ pulsegram <command> [options]
 
 | Command | Description | Key Options |
 | --- | --- | --- |
-| `init` | Configure bot token & self-registration password | `--token`, `--password`, `--port`, `--force` |
+| `init` | Configure bot token, admin user, & self-registration password | `--token`, `--password`, `--admin <userId>`, `--port`, `--force` |
 | `send [text]` | Send text, stdin, file/photo, or button prompt to receiver(s) | `--to <id\|@user>` (repeatable), `--all`, `--stdin`, `--title`, `--level`, `--source`, `--field k=v`, `--file`, `--photo`, `--caption`, `--buttons "Yes=yes\|No=no"`, `--ttl`, `--dedupe-key`, `--cooldown`, `--oversize chunk\|document`, `--silent`, `--force`, `--reply-to` |
 | `ask <question>` | Ask a registered receiver and block until reply/timeout | `--to <id\|@user>` (required), `--buttons`, `--match`, `--regex`, `--case-sensitive`, `--on-mismatch resolve\|reprompt`, `--max-reprompts`, `--timeout`, `--ttl`, `--no-unreplied`, `--source`, `--silent` |
 | `wait <id>` | Wait for reply to a prompt ID/shortId or numeric Telegram message ID | `--to <id\|@user>`, `--timeout`, `--match`, `--regex`, `--case-sensitive`, `--no-unreplied` |
@@ -170,7 +304,8 @@ pulsegram <command> [options]
 | `delete <msgId>` | Delete a sent Telegram message | `--to <id\|@user>` (required) |
 | `cancel <id\|all>` | Cancel a pending prompt or `all` | `--to <id\|@user>` (with `all`) |
 | `receivers <action>` | Manage registered receivers (`list`, `remove <id\|@user>`) | — |
-| `daemon <action>` | Manage hub daemon (`start`, `stop`, `status`, `restart`) | `--foreground` (with `start`) |
+| `admin <action>` | Manage bot admin user (`show`, `set <userId>`, `clear`) | — |
+| `daemon <action>` | Manage hub daemon (`start`, `stop`, `status`, `restart`) | `--foreground` (with `start`), `--extension <path>` (with `start`, `restart`) |
 | `mcp` | Start the stdio MCP server (strictly JSON-RPC on stdout) | Global flags |
 | `doctor` | Check Node version, `node:sqlite`, config, Telegram API, receivers, and hub | Global flags |
 
@@ -219,11 +354,14 @@ npx -y supergateway --stdio "pulsegram mcp" --port 8123
 
 ## Receiver Telegram Menu & Slash Commands
 
-After registering, receivers get:
+After registering, receivers get a default Egyptian Arabic interface (fully customizable—labels, copy, visibility, and keyboard layout—via the Bot Extension SDK):
 
-- **Persistent 2-column Reply Keyboard** (`📊 Status`, `📋 Pending`, `🔕 Mute`, `🔔 Unmute`, `🕘 History`, `🚪 Leave`) as the primary interface — collapsible anytime via Telegram's `⊞` icon. Tapping any button never accidentally answers a pending prompt.
-- **Native `≡ Menu` button** (bottom-left of Telegram's input bar) containing `/start` to register or reopen the button menu.
-- **Inline sub-menus** for mute durations (`15m`–`24h`), quick prompt cancellation, history counts (`5` / `10` / `20`), and leave confirmation.
+- **Persistent Reply Keyboard:**
+  - **Subscribers:** Mute (`🔕 كتم`), Unmute (`🔔 إلغاء الكتم`), and Leave (`🚪 خروج`).
+  - **Admin (configured via `init --admin`, `pulsegram admin set`, or `PULSEGRAM_ADMIN_USER_ID`):** additionally Status (`📊 الحالة`), Subscribers (`👥 المشتركين`), and Password (`🔑 الباسورد`).
+  - Collapsible anytime via Telegram's `⊞` icon; tapping a menu button never accidentally answers a pending prompt.
+- **Native `≡ Menu` button** (bottom-left of Telegram's input bar) containing `/start` (plus any custom commands with `showInMenu: true`).
+- **Inline sub-menus** for mute durations (`15m`–`24h`), leave confirmation, and admin subscriber/password management.
 
 You can also send these slash commands directly in Telegram:
 
@@ -254,6 +392,8 @@ You can also send these slash commands directly in Telegram:
 | --- | --- | --- |
 | `PULSEGRAM_BOT_TOKEN` | Telegram Bot API token from `@BotFather` | — |
 | `PULSEGRAM_REGISTER_PASSWORD` | Plaintext override for bot self-registration password (`init` stores an scrypt hash in `config.json`) | — |
+| `PULSEGRAM_ADMIN_USER_ID` | Telegram numeric user ID of the bot admin (unlocks admin menu buttons and commands) | — |
+| `PULSEGRAM_BOT_EXTENSION` | Path to a custom bot extension module loaded by `pulsegram daemon start` / `restart` | — |
 | `PULSEGRAM_DATA_DIR` | Directory for `config.json`, `pulsegram.sqlite`, `hub.secret`, PID/lock | OS user data dir |
 | `PULSEGRAM_HUB_HOST` | Hub bind host | `127.0.0.1` |
 | `PULSEGRAM_HUB_PORT` | Hub bind port | `47821` |
@@ -263,7 +403,7 @@ You can also send these slash commands directly in Telegram:
 
 **Security model:**
 
-- **Password-protected self-registration:** Unregistered private chats can only send `/start` and supply the registration password (verified in constant time with salted `scrypt` hashes, rate-limited with lockout after 5 failed attempts, and password messages are deleted on Telegram best-effort).
+- **Password-protected self-registration & deny-by-default unregistered chats:** Unregistered private chats remain deny-by-default—they can only send `/start` and supply the registration password (verified in constant time with salted `scrypt` hashes, rate-limited with lockout after 5 failed attempts, and password messages are deleted on Telegram best-effort)—unless explicitly opted in via `access: "unregistered" | "any"` or `registration.mode: "open"` / `beforeRegister`.
 - **Registered-only outbound delivery:** Every CLI, SDK, Hub HTTP, MCP, and local direct-mode send/ask requires an explicit registered target (`--to` or `--all`); unregistered IDs are rejected with `AUTH_ERROR`.
 - **Per-receiver isolation:** Prompts, callbacks, history, `/mute`, and dedupe cooldowns are strictly isolated by `chat_id`.
 - **Authenticated local API:** Every hub endpoint except `GET /v1/health` requires `Authorization: Bearer <hubSecret>`.

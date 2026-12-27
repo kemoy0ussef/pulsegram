@@ -3,6 +3,8 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
+import { loadBotExtensionFromFile } from "../bot/loader.js";
+import type { BotExtension } from "../bot/types.js";
 import {
   getConfigFilePath,
   loadConfigFile,
@@ -818,10 +820,18 @@ export const runAdminCommand = (
 
 const runDaemonStart = async (
   foreground: boolean,
-  globals: GlobalCliFlags
+  globals: GlobalCliFlags,
+  extensionPath?: string
 ): Promise<number> => {
   const clientCfg = buildClientConfigFromGlobals(globals);
   const config = resolveConfig(clientCfg);
+
+  let extension: BotExtension | undefined;
+  let resolvedExtensionPath: string | undefined;
+  if (extensionPath !== undefined && extensionPath.trim().length > 0) {
+    resolvedExtensionPath = path.resolve(extensionPath.trim());
+    extension = await loadBotExtensionFromFile(resolvedExtensionPath);
+  }
 
   if (foreground) {
     const cliEntry = resolveCurrentCliEntry();
@@ -845,7 +855,12 @@ const runDaemonStart = async (
       level: "info",
       secrets,
     });
-    const daemon = await startHubDaemon({ config, logger });
+    if (resolvedExtensionPath !== undefined) {
+      logger.info("Loaded bot extension module", {
+        extensionPath: resolvedExtensionPath,
+      });
+    }
+    const daemon = await startHubDaemon({ config, logger, extension });
     logger.info("Hub daemon started", {
       hubUrl: daemon.hubUrl,
       pid: process.pid,
@@ -858,6 +873,7 @@ const runDaemonStart = async (
 
   const health = await ensureDaemonRunning(config, {
     cliEntryPath: resolveCurrentCliEntry(),
+    extensionPath: resolvedExtensionPath,
   });
   if (globals.json) {
     printJson({ running: true, hubUrl: config.hubUrl, ...health });
@@ -878,6 +894,7 @@ export const runDaemonCommand = async (
     options: {
       ...GLOBAL_OPTIONS_SPEC,
       foreground: { type: "boolean", default: false },
+      extension: { type: "string" },
     },
     allowPositionals: true,
     strict: true,
@@ -885,10 +902,20 @@ export const runDaemonCommand = async (
 
   const action = parsed.positionals.at(0) ?? "";
   const clientCfg = buildClientConfigFromGlobals(globals);
+  const rawExtension =
+    parsed.values.extension ?? process.env.PULSEGRAM_BOT_EXTENSION;
+  const extensionPath =
+    rawExtension !== undefined && rawExtension.trim().length > 0
+      ? rawExtension.trim()
+      : undefined;
 
   switch (action) {
     case "start": {
-      return await runDaemonStart(parsed.values.foreground, globals);
+      return await runDaemonStart(
+        parsed.values.foreground,
+        globals,
+        extensionPath
+      );
     }
     case "stop": {
       const config = resolveConfig(clientCfg, { requireAuth: false });
@@ -932,11 +959,11 @@ export const runDaemonCommand = async (
     case "restart": {
       const noAuthConfig = resolveConfig(clientCfg, { requireAuth: false });
       await stopDaemon(noAuthConfig);
-      return await runDaemonStart(false, globals);
+      return await runDaemonStart(false, globals, extensionPath);
     }
     default: {
       throw createValidationError(
-        "Usage: pulsegram daemon <start|stop|status|restart> [--foreground]"
+        "Usage: pulsegram daemon <start|stop|status|restart> [--foreground] [--extension <path>]"
       );
     }
   }

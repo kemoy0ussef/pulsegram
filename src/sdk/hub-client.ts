@@ -3,6 +3,7 @@ import path from "node:path";
 
 import { z } from "zod";
 
+import type { InlineButtonSpec } from "../bot/buttons.js";
 import { readHubSecretIfExists } from "../core/config.js";
 import {
   createAuthError,
@@ -263,6 +264,7 @@ export interface HubSendMessagePayload {
   readonly dedupeKey?: string | undefined;
   readonly cooldownMs?: number | undefined;
   readonly buttons?: readonly PromptButton[] | undefined;
+  readonly inlineButtons?: readonly (readonly InlineButtonSpec[])[] | undefined;
   readonly ttlMs?: number | undefined;
   readonly allowUnreplied?: boolean | undefined;
   readonly editOnClose?: boolean | undefined;
@@ -283,6 +285,7 @@ export interface HubSendFilePayload {
   readonly dedupeKey?: string | undefined;
   readonly cooldownMs?: number | undefined;
   readonly buttons?: readonly PromptButton[] | undefined;
+  readonly inlineButtons?: readonly (readonly InlineButtonSpec[])[] | undefined;
   readonly ttlMs?: number | undefined;
   readonly allowUnreplied?: boolean | undefined;
   readonly editOnClose?: boolean | undefined;
@@ -437,6 +440,9 @@ const buildMultipartFileForm = async (
   appendOptionalFormField(form, "replyToMessageId", opts.replyToMessageId);
   if (opts.buttons !== undefined && opts.buttons.length > 0) {
     form.append("buttons", JSON.stringify(opts.buttons));
+  }
+  if (opts.inlineButtons !== undefined) {
+    form.append("inlineButtons", JSON.stringify(opts.inlineButtons));
   }
   return form;
 };
@@ -865,6 +871,7 @@ export const createHubHttpClient = (
             dedupeKey: opts.dedupeKey,
             cooldownMs: opts.cooldownMs,
             buttons: opts.buttons,
+            inlineButtons: opts.inlineButtons,
             ttlMs: opts.ttlMs,
             allowUnreplied: opts.allowUnreplied,
             editOnClose: opts.editOnClose,
@@ -901,6 +908,7 @@ export const createHubHttpClient = (
             dedupeKey: opts.dedupeKey,
             cooldownMs: opts.cooldownMs,
             buttons: opts.buttons,
+            inlineButtons: opts.inlineButtons,
             ttlMs: opts.ttlMs,
             allowUnreplied: opts.allowUnreplied,
             editOnClose: opts.editOnClose,
@@ -925,6 +933,7 @@ export const createHubHttpClient = (
           to: opts.to,
           text,
           parseMode: opts.parseMode,
+          inlineButtons: opts.inlineButtons,
         }),
       });
     },

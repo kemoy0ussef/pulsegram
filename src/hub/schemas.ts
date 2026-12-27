@@ -1,5 +1,12 @@
 import { z } from "zod";
 
+import {
+  buildCustomInlineKeyboard,
+  MAX_INLINE_BUTTON_LABEL_LENGTH,
+  MAX_INLINE_BUTTONS_PER_ROW,
+} from "../bot/buttons.js";
+import { EXTENSION_ACTION_ID_PATTERN } from "../telegram/callback.js";
+
 export const AlertLevelSchema = z.enum([
   "info",
   "success",
@@ -12,6 +19,35 @@ export const PromptButtonSchema = z.object({
   label: z.string().min(1).max(64),
   value: z.string().min(1).max(256),
 });
+
+export const InlineButtonSpecSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("action"),
+    label: z.string().trim().min(1).max(MAX_INLINE_BUTTON_LABEL_LENGTH),
+    actionId: z.string().regex(EXTENSION_ACTION_ID_PATTERN),
+    payload: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal("url"),
+    label: z.string().trim().min(1).max(MAX_INLINE_BUTTON_LABEL_LENGTH),
+    url: z.string().trim().min(1),
+  }),
+]);
+
+export const InlineButtonsRowsSchema = z
+  .array(z.array(InlineButtonSpecSchema).min(1).max(MAX_INLINE_BUTTONS_PER_ROW))
+  .min(1)
+  .superRefine((rows, ctx) => {
+    try {
+      buildCustomInlineKeyboard(rows);
+    } catch (error) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          error instanceof Error ? error.message : "Invalid inlineButtons",
+      });
+    }
+  });
 
 export const ReceiverTargetSchema = z.union([
   z.number().int().positive(),
@@ -40,6 +76,25 @@ const validateTargetFields = (
   }
 };
 
+const validateButtonExclusivity = (
+  data: {
+    readonly buttons?: readonly unknown[] | undefined;
+    readonly inlineButtons?: readonly unknown[] | undefined;
+  },
+  ctx: z.RefinementCtx
+): void => {
+  if (
+    data.buttons !== undefined &&
+    data.buttons.length > 0 &&
+    data.inlineButtons !== undefined
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      message: 'Cannot specify both "buttons" and "inlineButtons".',
+    });
+  }
+};
+
 export const SendMessageBodySchema = z
   .object({
     to: z
@@ -56,6 +111,7 @@ export const SendMessageBodySchema = z
     dedupeKey: z.string().min(1).max(256).optional(),
     cooldownMs: z.number().int().min(0).optional(),
     buttons: z.array(PromptButtonSchema).max(32).optional(),
+    inlineButtons: InlineButtonsRowsSchema.optional(),
     ttlMs: z.number().int().min(100).optional(),
     allowUnreplied: z.boolean().optional(),
     editOnClose: z.boolean().optional(),
@@ -63,7 +119,8 @@ export const SendMessageBodySchema = z
     oversizeFilename: z.string().min(1).max(128).optional(),
     replyToMessageId: z.number().int().positive().optional(),
   })
-  .superRefine(validateTargetFields);
+  .superRefine(validateTargetFields)
+  .superRefine(validateButtonExclusivity);
 
 export const SendFileJsonBodySchema = z
   .object({
@@ -83,17 +140,20 @@ export const SendFileJsonBodySchema = z
     dedupeKey: z.string().min(1).max(256).optional(),
     cooldownMs: z.number().int().min(0).optional(),
     buttons: z.array(PromptButtonSchema).max(32).optional(),
+    inlineButtons: InlineButtonsRowsSchema.optional(),
     ttlMs: z.number().int().min(100).optional(),
     allowUnreplied: z.boolean().optional(),
     editOnClose: z.boolean().optional(),
     replyToMessageId: z.number().int().positive().optional(),
   })
-  .superRefine(validateTargetFields);
+  .superRefine(validateTargetFields)
+  .superRefine(validateButtonExclusivity);
 
 export const EditMessageBodySchema = z.object({
   to: ReceiverTargetSchema.optional(),
   text: z.string().min(1),
   parseMode: z.enum(["HTML", "MarkdownV2", "Markdown"]).nullable().optional(),
+  inlineButtons: InlineButtonsRowsSchema.optional(),
 });
 
 export const CreatePromptBodySchema = z.object({

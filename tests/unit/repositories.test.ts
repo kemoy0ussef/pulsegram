@@ -1,9 +1,19 @@
+import { DatabaseSync } from "node:sqlite";
+
 import { afterEach, describe, expect, it } from "vitest";
 
-import { openPulsegramDatabase } from "../../src/db/database.js";
+import { PulsegramError } from "../../src/core/errors.js";
+import {
+  getDatabasePath,
+  openPulsegramDatabase,
+} from "../../src/db/database.js";
 import type { PulsegramDatabase } from "../../src/db/database.js";
 import { LATEST_SCHEMA_VERSION } from "../../src/db/migrations.js";
-import { createRepositories } from "../../src/db/repositories.js";
+import {
+  createRepositories,
+  MAX_USER_STATE_KEY_LENGTH,
+  MAX_USER_STATE_VALUE_BYTES,
+} from "../../src/db/repositories.js";
 import { createTempWorkspace } from "../helpers/test-env.js";
 import type { TempWorkspace } from "../helpers/test-env.js";
 
@@ -255,5 +265,250 @@ describe("SQLite repositories", () => {
       repos.findRepliesForMessage(500, { chatId: 99, allowUnreplied: false })[0]
         ?.text
     ).toBe("bob explicit reply");
+  });
+
+  it("upgrades an existing v1 database to v2 cleanly without losing receivers or state", () => {
+    const ws = createTempWorkspace("pulsegram-v1-upgrade-");
+    workspaces.push(ws);
+    const dbPath = getDatabasePath(ws.dir);
+
+    const v1Db = new DatabaseSync(dbPath);
+    v1Db.exec(`
+      CREATE TABLE bot_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE receivers (
+        user_id INTEGER PRIMARY KEY,
+        username TEXT,
+        first_name TEXT,
+        last_name TEXT,
+        registered_at INTEGER NOT NULL,
+        muted_until_ms INTEGER
+      );
+      CREATE TABLE registration_attempts (
+        user_id INTEGER PRIMARY KEY,
+        awaiting_password INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        locked_until_ms INTEGER,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE prompts (
+        id TEXT PRIMARY KEY,
+        short_id TEXT NOT NULL UNIQUE,
+        telegram_message_id INTEGER,
+        chat_id INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        text TEXT NOT NULL,
+        source TEXT,
+        options_json TEXT,
+        allow_unreplied INTEGER NOT NULL DEFAULT 1,
+        correlation_id TEXT,
+        answer_text TEXT,
+        answer_value TEXT,
+        answer_source TEXT,
+        answer_message_id INTEGER,
+        answered_at INTEGER,
+        expires_at INTEGER,
+        edit_on_close INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE messages (
+        id TEXT PRIMARY KEY,
+        direction TEXT NOT NULL,
+        telegram_message_id INTEGER,
+        chat_id INTEGER NOT NULL,
+        reply_to_message_id INTEGER,
+        text TEXT,
+        parse_mode TEXT,
+        severity TEXT,
+        source TEXT,
+        title TEXT,
+        fields_json TEXT,
+        attachments_json TEXT,
+        prompt_id TEXT,
+        silent INTEGER NOT NULL DEFAULT 0,
+        suppressed_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE dedupe_state (
+        chat_id INTEGER NOT NULL,
+        dedupe_key TEXT NOT NULL,
+        last_sent_at INTEGER NOT NULL,
+        cooldown_ms INTEGER NOT NULL,
+        suppressed_count INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (chat_id, dedupe_key)
+      );
+      INSERT INTO bot_state (key, value, updated_at) VALUES ('last_update_id', '4242', 1700000000000);
+      INSERT INTO receivers (user_id, username, first_name, last_name, registered_at, muted_until_ms)
+        VALUES (777, 'legacy_user', 'Legacy', 'User', 1700000000000, NULL);
+      PRAGMA user_version = 1;
+    `);
+    v1Db.close();
+
+    const upgraded = openPulsegramDatabase(ws.dir);
+    dbs.push(upgraded);
+    expect(upgraded.schemaVersion).toBe(2);
+    expect(LATEST_SCHEMA_VERSION).toBe(2);
+
+    const repos = createRepositories(upgraded);
+    expect(repos.getLastUpdateId()).toBe(4242);
+    expect(repos.getReceiverById(777)?.username).toBe("legacy_user");
+
+    repos.setUserState(777, "theme", "dark");
+    expect(repos.getUserState(777, "theme")).toBe("dark");
+  });
+
+  it("supports user_state CRUD, persistence, pre-registration storage, and retains state on removeReceiver", () => {
+    const { ws, database, repos } = openTestDb();
+    const preRegUserId = 88_001;
+
+    // Pre-registration user (no row in receivers)
+    expect(repos.isReceiverRegistered(preRegUserId)).toBe(false);
+    expect(repos.getUserState(preRegUserId, "onboarding")).toBeUndefined();
+
+    const complexValue = {
+      step: 2,
+      tags: ["alpha", "عربي"],
+      nested: { active: true, score: null },
+    };
+    repos.setUserState(preRegUserId, "onboarding", complexValue);
+    repos.setUserState(preRegUserId, "count", 3);
+    repos.setUserState(preRegUserId, "flag", false);
+    repos.setUserState(preRegUserId, "nullable", null);
+
+    expect(repos.getUserState(preRegUserId, "onboarding")).toEqual(
+      complexValue
+    );
+    expect(repos.getUserState(preRegUserId, "count")).toBe(3);
+    expect(repos.getUserState(preRegUserId, "flag")).toBe(false);
+    expect(repos.getUserState(preRegUserId, "nullable")).toBeNull();
+    expect(repos.getAllUserState(preRegUserId)).toEqual({
+      count: 3,
+      flag: false,
+      nullable: null,
+      onboarding: complexValue,
+    });
+
+    // Update existing key
+    repos.setUserState(preRegUserId, "count", 4);
+    expect(repos.getUserState(preRegUserId, "count")).toBe(4);
+
+    // Register and then remove receiver; user_state must remain intact
+    repos.upsertReceiver({ userId: preRegUserId, username: "pre_reg" });
+    expect(repos.removeReceiver(preRegUserId).removed).toBe(true);
+    expect(repos.getUserState(preRegUserId, "onboarding")).toEqual(
+      complexValue
+    );
+
+    // Persist across reopen
+    database.close();
+    const reopened = openPulsegramDatabase(ws.dir);
+    dbs.push(reopened);
+    const reopenedRepos = createRepositories(reopened);
+    expect(reopenedRepos.getUserState(preRegUserId, "onboarding")).toEqual(
+      complexValue
+    );
+
+    // Delete single key
+    expect(reopenedRepos.deleteUserState(preRegUserId, "flag")).toBe(true);
+    expect(reopenedRepos.deleteUserState(preRegUserId, "flag")).toBe(false);
+    expect(reopenedRepos.getUserState(preRegUserId, "flag")).toBeUndefined();
+
+    // Clear remaining keys
+    expect(reopenedRepos.clearUserState(preRegUserId)).toBe(3);
+    expect(reopenedRepos.clearUserState(preRegUserId)).toBe(0);
+    expect(reopenedRepos.getAllUserState(preRegUserId)).toEqual({});
+  });
+
+  it("validates user_state userId, key length, JSON serializability, and 64KB UTF-8 byte limit", () => {
+    const { repos } = openTestDb();
+
+    expect(() => {
+      repos.setUserState(0, "k", "v");
+    }).toThrow(PulsegramError);
+    expect(() => {
+      repos.setUserState(-5, "k", "v");
+    }).toThrow(PulsegramError);
+    expect(() => {
+      repos.setUserState(1.5, "k", "v");
+    }).toThrow(PulsegramError);
+
+    expect(() => {
+      repos.setUserState(10, "", "v");
+    }).toThrow(PulsegramError);
+    expect(() => {
+      repos.setUserState(10, "   ", "v");
+    }).toThrow(PulsegramError);
+    expect(() => {
+      repos.setUserState(10, "k".repeat(MAX_USER_STATE_KEY_LENGTH + 1), "v");
+    }).toThrow(PulsegramError);
+    expect(() => {
+      repos.setUserState(10, "k".repeat(MAX_USER_STATE_KEY_LENGTH), "ok");
+    }).not.toThrow();
+
+    expect(() => {
+      repos.setUserState(10, "undef", undefined);
+    }).toThrow(PulsegramError);
+    expect(() => {
+      repos.setUserState(10, "bigint", 10n);
+    }).toThrow(PulsegramError);
+
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(() => {
+      repos.setUserState(10, "circular", circular);
+    }).toThrow(PulsegramError);
+
+    // Exact 65,536-byte JSON string (2 quotes + 65,534 ASCII bytes) succeeds
+    const exactMax = "a".repeat(MAX_USER_STATE_VALUE_BYTES - 2);
+    expect(() => {
+      repos.setUserState(10, "max", exactMax);
+    }).not.toThrow();
+    expect(repos.getUserState(10, "max")).toBe(exactMax);
+
+    // 65,537 bytes fails
+    const overMax = "a".repeat(MAX_USER_STATE_VALUE_BYTES - 1);
+    expect(() => {
+      repos.setUserState(10, "over", overMax);
+    }).toThrow(PulsegramError);
+
+    // Multi-byte UTF-8 overflow (each Arabic char is 2 bytes in UTF-8)
+    const multiByteOver = "م".repeat(MAX_USER_STATE_VALUE_BYTES / 2);
+    expect(() => {
+      repos.setUserState(10, "utf8_over", multiByteOver);
+    }).toThrow(PulsegramError);
+  });
+
+  it("expires only the targeted pending prompt via expirePromptIfPending", () => {
+    const { repos } = openTestDb();
+
+    const p1 = repos.createPrompt({
+      chatId: 101,
+      text: "First prompt",
+      expiresAt: Date.now() + 60_000,
+    });
+    const p2 = repos.createPrompt({
+      chatId: 202,
+      text: "Other chat prompt",
+      expiresAt: Date.now() - 1000,
+    });
+
+    // Wrong chatId does not expire p1
+    expect(repos.expirePromptIfPending(p1.id, { chatId: 999 })).toBeNull();
+    expect(repos.getPromptById(p1.id)?.status).toBe("pending");
+
+    // Targeted expire via shortId + matching chatId updates only p1 to timed_out
+    const expired = repos.expirePromptIfPending(p1.shortId, { chatId: 101 });
+    expect(expired?.id).toBe(p1.id);
+    expect(expired?.status).toBe("timed_out");
+
+    // Second call returns null because p1 is no longer pending
+    expect(repos.expirePromptIfPending(p1.id, { chatId: 101 })).toBeNull();
+
+    // Unrelated chat's prompt (even past expiresAt) remains untouched
+    expect(repos.getPromptById(p2.id)?.status).toBe("pending");
   });
 });

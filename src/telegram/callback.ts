@@ -255,3 +255,73 @@ export const decodeCommandCallback = (
 
   return null;
 };
+
+export const EXTENSION_CALLBACK_PREFIX = "pgext";
+export const EXTENSION_ACTION_ID_PATTERN = /^[A-Za-z0-9_-]{1,32}$/u;
+
+export interface ParsedExtensionCallback {
+  readonly actionId: string;
+  readonly payload?: string | undefined;
+}
+
+/**
+ * Encodes a bot extension inline action payload as `pgext:<actionId>` or `pgext:<actionId>:<payload>`
+ * guaranteed <= 64 UTF-8 bytes.
+ */
+export const encodeExtensionCallback = (
+  actionId: string,
+  payload?: string
+): string => {
+  if (!EXTENSION_ACTION_ID_PATTERN.test(actionId)) {
+    throw createValidationError(
+      `Invalid extension actionId "${actionId}": must match ${EXTENSION_ACTION_ID_PATTERN.source}`
+    );
+  }
+
+  const encoded =
+    payload === undefined || payload.length === 0
+      ? `${EXTENSION_CALLBACK_PREFIX}:${actionId}`
+      : `${EXTENSION_CALLBACK_PREFIX}:${actionId}:${payload}`;
+  const byteLength = Buffer.byteLength(encoded, "utf-8");
+  if (byteLength > TELEGRAM_MAX_CALLBACK_BYTES) {
+    throw createValidationError(
+      `Encoded extension callback_data exceeds Telegram's ${String(TELEGRAM_MAX_CALLBACK_BYTES)}-byte limit (${String(byteLength)} bytes)`
+    );
+  }
+
+  return encoded;
+};
+
+/**
+ * Decodes a `pgext:<actionId>[:<payload>]` inline button payload, or returns null if unrecognized.
+ * Payload itself may contain colons.
+ */
+export const decodeExtensionCallback = (
+  data: string
+): ParsedExtensionCallback | null => {
+  const prefix = `${EXTENSION_CALLBACK_PREFIX}:`;
+  if (!data.startsWith(prefix)) {
+    return null;
+  }
+
+  const rest = data.slice(prefix.length);
+  const colonIndex = rest.indexOf(":");
+  if (colonIndex === -1) {
+    if (!EXTENSION_ACTION_ID_PATTERN.test(rest)) {
+      return null;
+    }
+    return { actionId: rest };
+  }
+
+  const actionId = rest.slice(0, colonIndex);
+  if (!EXTENSION_ACTION_ID_PATTERN.test(actionId)) {
+    return null;
+  }
+
+  const payload = rest.slice(colonIndex + 1);
+  if (payload.length === 0) {
+    return { actionId };
+  }
+
+  return { actionId, payload };
+};

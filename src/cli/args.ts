@@ -356,7 +356,8 @@ Subcommands:
   daemon: `Usage: pulsegram daemon <start|stop|status|restart> [options]
 
 Options:
-  --foreground              Run the hub daemon in the foreground (with "start")`,
+  --foreground              Run the hub daemon in the foreground (with "start")
+  --extension <path>        Load a custom bot extension module (with "start" or "restart")`,
 
   mcp: `Usage: pulsegram mcp [options]
 

@@ -1,6 +1,9 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 
+import { buildCustomInlineKeyboard } from "../bot/buttons.js";
+import type { InlineButtonSpec } from "../bot/buttons.js";
+import { connectRemoteBot } from "../bot/remote-client.js";
 import { resolveConfig } from "../core/config.js";
 import {
   createAuthError,
@@ -72,6 +75,21 @@ const normalizeButtons = (
   return buttons.map((btn) =>
     typeof btn === "string" ? { label: btn, value: btn } : btn
   );
+};
+
+const assertMutuallyExclusiveButtons = (
+  buttons: readonly PromptButton[] | undefined,
+  inlineButtons: readonly (readonly InlineButtonSpec[])[] | undefined
+): void => {
+  if (
+    buttons !== undefined &&
+    buttons.length > 0 &&
+    inlineButtons !== undefined
+  ) {
+    throw createValidationError(
+      'Cannot specify both "buttons" and "inlineButtons".'
+    );
+  }
 };
 
 const toTelegramUploadInput = (file: SdkFileInput): TelegramUploadInput => {
@@ -221,6 +239,10 @@ const sendDirectTextChunks = async (
   text: string,
   options: Omit<SendOptions, "to">
 ): Promise<number | null> => {
+  const replyMarkup =
+    options.inlineButtons === undefined
+      ? undefined
+      : buildCustomInlineKeyboard(options.inlineButtons);
   const hasAlertFormatting =
     options.level !== undefined ||
     options.title !== undefined ||
@@ -249,6 +271,7 @@ const sendDirectTextChunks = async (
         parseMode: null,
         disableNotification: options.silent,
         replyToMessageId: options.replyToMessageId,
+        replyMarkup,
       });
       return docMsg.message_id;
     }
@@ -261,6 +284,7 @@ const sendDirectTextChunks = async (
       if (chunk === undefined) {
         return lastId;
       }
+      const isLast = idx === chunks.length - 1;
       const batch = await telegram.sendMessage({
         chatId,
         text: chunk,
@@ -268,6 +292,7 @@ const sendDirectTextChunks = async (
         parseMode: "HTML",
         disableNotification: options.silent,
         replyToMessageId: idx === 0 ? options.replyToMessageId : undefined,
+        replyMarkup: isLast ? replyMarkup : undefined,
       });
       const nextId = batch.at(-1)?.message_id ?? lastId;
       return await sendChunk(idx + 1, nextId);
@@ -281,6 +306,7 @@ const sendDirectTextChunks = async (
     parseMode: "HTML",
     disableNotification: options.silent,
     replyToMessageId: options.replyToMessageId,
+    replyMarkup,
     oversizeMode: options.oversizeMode,
     oversizeFilename: options.oversizeFilename,
   });
@@ -470,11 +496,16 @@ export const createClient = (
       },
       async () => {
         const receiver = resolveLocalSingleReceiver(config, options.to);
+        const replyMarkup =
+          options.inlineButtons === undefined
+            ? undefined
+            : buildCustomInlineKeyboard(options.inlineButtons);
         await getTelegramClient().editMessageText({
           chatId: receiver.userId,
           messageId: telegramMessageId,
           text,
           parseMode: options.parseMode,
+          replyMarkup,
         });
       }
     );
@@ -631,6 +662,7 @@ export const createClient = (
   const send: PulsegramClient["send"] = async (text, options) => {
     const source = options.source ?? defaultSource;
     const buttons = normalizeButtons(options.buttons);
+    assertMutuallyExclusiveButtons(buttons, options.inlineButtons);
     const mergedOptions: SendOptions = { ...options, source };
 
     return await withDirectFallback(
@@ -648,6 +680,7 @@ export const createClient = (
           dedupeKey: mergedOptions.dedupeKey,
           cooldownMs: mergedOptions.cooldownMs,
           buttons,
+          inlineButtons: mergedOptions.inlineButtons,
           ttlMs: mergedOptions.ttlMs,
           allowUnreplied: mergedOptions.allowUnreplied,
           editOnClose: mergedOptions.editOnClose,
@@ -709,6 +742,7 @@ export const createClient = (
     }
     const source = options.source ?? defaultSource;
     const buttons = normalizeButtons(options.buttons);
+    assertMutuallyExclusiveButtons(buttons, options.inlineButtons);
 
     return await withDirectFallback<BroadcastResult>(
       "broadcast",
@@ -726,6 +760,7 @@ export const createClient = (
           dedupeKey: options.dedupeKey,
           cooldownMs: options.cooldownMs,
           buttons,
+          inlineButtons: options.inlineButtons,
           ttlMs: options.ttlMs,
           allowUnreplied: options.allowUnreplied,
           editOnClose: options.editOnClose,
@@ -763,6 +798,7 @@ export const createClient = (
   const sendFile: PulsegramClient["sendFile"] = async (file, options) => {
     const source = options.source ?? defaultSource;
     const buttons = normalizeButtons(options.buttons);
+    assertMutuallyExclusiveButtons(buttons, options.inlineButtons);
     const kind = options.kind ?? "document";
 
     return await withDirectFallback(
@@ -793,6 +829,10 @@ export const createClient = (
         const receiver = resolveLocalSingleReceiver(config, options.to);
         const upload = toTelegramUploadInput(file);
         const telegram = getTelegramClient();
+        const replyMarkup =
+          options.inlineButtons === undefined
+            ? undefined
+            : buildCustomInlineKeyboard(options.inlineButtons);
         const sent =
           kind === "photo"
             ? await telegram.sendPhoto({
@@ -801,6 +841,7 @@ export const createClient = (
                 caption: options.caption,
                 disableNotification: options.silent,
                 replyToMessageId: options.replyToMessageId,
+                replyMarkup,
               })
             : await telegram.sendDocument({
                 chatId: receiver.userId,
@@ -808,6 +849,7 @@ export const createClient = (
                 caption: options.caption,
                 disableNotification: options.silent,
                 replyToMessageId: options.replyToMessageId,
+                replyMarkup,
               });
         return createMessageHandle(
           {
@@ -843,6 +885,7 @@ export const createClient = (
     }
     const source = options.source ?? defaultSource;
     const buttons = normalizeButtons(options.buttons);
+    assertMutuallyExclusiveButtons(buttons, options.inlineButtons);
     const kind = options.kind ?? "document";
 
     return await withDirectFallback<BroadcastResult>(
@@ -864,6 +907,10 @@ export const createClient = (
         );
         const upload = toTelegramUploadInput(file);
         const telegram = getTelegramClient();
+        const replyMarkup =
+          options.inlineButtons === undefined
+            ? undefined
+            : buildCustomInlineKeyboard(options.inlineButtons);
         const results = await runBroadcastSequentially(
           receivers,
           async (receiver) => {
@@ -875,6 +922,7 @@ export const createClient = (
                     caption: options.caption,
                     disableNotification: options.silent,
                     replyToMessageId: options.replyToMessageId,
+                    replyMarkup,
                   })
                 : await telegram.sendDocument({
                     chatId: receiver.userId,
@@ -882,6 +930,7 @@ export const createClient = (
                     caption: options.caption,
                     disableNotification: options.silent,
                     replyToMessageId: options.replyToMessageId,
+                    replyMarkup,
                   });
             return sent.message_id;
           }
@@ -991,7 +1040,7 @@ export const createClient = (
     return await runAttempt(0);
   };
 
-  return {
+  const client: PulsegramClient = {
     notify,
     send,
     broadcast,
@@ -1077,5 +1126,18 @@ export const createClient = (
         innerUnsub?.();
       };
     },
+    attachBot: async (bot, options) => {
+      await ensureHubReady("attachBot");
+      return await connectRemoteBot(bot, {
+        ...options,
+        hubUrl: config.hubUrl,
+        hubSecret: config.hubSecret,
+        dataDir: config.dataDir,
+        logger: options?.logger ?? logger,
+        existingClient: client,
+      });
+    },
   };
+
+  return client;
 };

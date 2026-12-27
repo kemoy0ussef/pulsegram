@@ -1,4 +1,78 @@
 export {
+  createBot,
+  defineBot,
+  resolveBotExtensionInput,
+} from "./bot/builder.js";
+export type {
+  BotDefinition,
+  BotExtensionInput,
+  CreateBotOptions,
+  PulsegramBot,
+  RunningBot,
+  StartBotOptions,
+} from "./bot/builder.js";
+export {
+  buildCustomInlineKeyboard,
+  inlineButton,
+  MAX_INLINE_BUTTON_LABEL_LENGTH,
+  MAX_INLINE_BUTTONS_PER_ROW,
+  MAX_INLINE_BUTTONS_TOTAL,
+} from "./bot/buttons.js";
+export type { InlineButtonSpec } from "./bot/buttons.js";
+export { resolveBotCopy } from "./bot/copy.js";
+export type {
+  ResolvedBotButtonsCopy,
+  ResolvedBotCopy,
+  ResolvedBotMessagesCopy,
+  ResolvedBotToastsCopy,
+} from "./bot/copy.js";
+export { loadBotExtensionFromFile } from "./bot/loader.js";
+export type { ConnectBotOptions, ConnectedBot } from "./bot/remote-client.js";
+export { serializeBotManifest } from "./bot/remote-protocol.js";
+export type { RemoteBotManifest } from "./bot/remote-protocol.js";
+export type {
+  BeforeFinalizeDecision,
+  BeforeRegisterDecision,
+  BotAccessLevel,
+  BotActionDefinition,
+  BotAskOptions,
+  BotCallbackContext,
+  BotCommandContext,
+  BotCommandDefinition,
+  BotContext,
+  BotCopyOverrides,
+  BotErrorHandler,
+  BotExtension,
+  BotKeyboardBuiltinItem,
+  BotKeyboardConfig,
+  BotKeyboardLayoutRow,
+  BotLeaveContext,
+  BotMenuButtonDefinition,
+  BotMenuButtonPlacement,
+  BotMessageContext,
+  BotMessagePayload,
+  BotMiddleware,
+  BotRegistrationConfig,
+  BotRegistrationContext,
+  BotStagesConfig,
+  BotStartContext,
+  BotUserState,
+  BotVisibilityContext,
+  BuiltinMenuButtonId,
+  HandlerConcurrencyPolicy,
+  MenuButtonVisibility,
+  RegistrationMode,
+  StageHookConfig,
+  StageMessageFn,
+  StageMessageInput,
+  StageMessageMode,
+  StageMessageResult,
+} from "./bot/types.js";
+export {
+  validateBotExtension,
+  validateMessagePayload,
+} from "./bot/validate.js";
+export {
   DEFAULT_API_BASE_URL,
   DEFAULT_HUB_HOST,
   DEFAULT_HUB_PORT,
@@ -70,7 +144,11 @@ export {
 } from "./db/database.js";
 export type { PulsegramDatabase } from "./db/database.js";
 export { LATEST_SCHEMA_VERSION, runMigrations } from "./db/migrations.js";
-export { createRepositories } from "./db/repositories.js";
+export {
+  createRepositories,
+  MAX_USER_STATE_KEY_LENGTH,
+  MAX_USER_STATE_VALUE_BYTES,
+} from "./db/repositories.js";
 export type {
   AnswerPromptInput,
   CreatePromptInput,
@@ -181,9 +259,14 @@ export type {
 export {
   buildInlineKeyboard,
   decodeCallbackData,
+  decodeExtensionCallback,
   encodeCallbackData,
+  encodeExtensionCallback,
+  EXTENSION_ACTION_ID_PATTERN,
+  EXTENSION_CALLBACK_PREFIX,
   TELEGRAM_MAX_CALLBACK_BYTES,
 } from "./telegram/callback.js";
+export type { ParsedExtensionCallback } from "./telegram/callback.js";
 export {
   TELEGRAM_MAX_UPLOAD_BYTES,
   TelegramClient,

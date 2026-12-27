@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
+import { createValidationError } from "../core/errors.js";
 import type {
   AlertLevel,
   AnswerSource,
@@ -243,6 +244,55 @@ const mapRegistrationAttemptRow = (
 
 const POSITIVE_INT_REGEX = /^\d+$/u;
 
+export const MAX_USER_STATE_KEY_LENGTH = 128;
+export const MAX_USER_STATE_VALUE_BYTES = 65_536;
+
+const validateUserStateUserId = (userId: number): void => {
+  if (!Number.isSafeInteger(userId) || userId <= 0) {
+    throw createValidationError(
+      `Invalid user state userId ${String(userId)}: must be a positive safe integer`
+    );
+  }
+};
+
+const normalizeUserStateKey = (key: string): string => {
+  const trimmed = key.trim();
+  if (trimmed.length === 0) {
+    throw createValidationError("User state key must be non-empty");
+  }
+  if (trimmed.length > MAX_USER_STATE_KEY_LENGTH) {
+    throw createValidationError(
+      `User state key exceeds maximum length of ${String(MAX_USER_STATE_KEY_LENGTH)} characters`
+    );
+  }
+  return trimmed;
+};
+
+const serializeUserStateValue = (value: unknown): string => {
+  if (value === undefined) {
+    throw createValidationError("User state value cannot be undefined");
+  }
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(value);
+  } catch (error) {
+    throw createValidationError(
+      `User state value could not be serialized to JSON: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error }
+    );
+  }
+  if (typeof serialized !== "string") {
+    throw createValidationError("User state value must be JSON-serializable");
+  }
+  const byteLength = Buffer.byteLength(serialized, "utf-8");
+  if (byteLength > MAX_USER_STATE_VALUE_BYTES) {
+    throw createValidationError(
+      `User state value exceeds maximum size of ${String(MAX_USER_STATE_VALUE_BYTES)} UTF-8 bytes (${String(byteLength)} bytes)`
+    );
+  }
+  return serialized;
+};
+
 export interface InsertMessageInput {
   readonly id?: string | undefined;
   readonly direction: MessageDirection;
@@ -417,12 +467,29 @@ export interface PulsegramRepositories {
       readonly nowMs?: number | undefined;
     }
   ) => PromptRecord | null;
+  readonly expirePromptIfPending: (
+    id: string,
+    options?: {
+      readonly chatId?: number | undefined;
+      readonly nowMs?: number | undefined;
+    }
+  ) => PromptRecord | null;
   readonly cancelAllPendingPrompts: (options?: {
     readonly chatId?: number | undefined;
     readonly nowMs?: number | undefined;
   }) => PromptRecord[];
   readonly deletePrompt: (id: string) => void;
   readonly expireDuePrompts: (nowMs?: number) => PromptRecord[];
+  readonly getUserState: (userId: number, key: string) => unknown;
+  readonly setUserState: (
+    userId: number,
+    key: string,
+    value: unknown,
+    nowMs?: number
+  ) => void;
+  readonly deleteUserState: (userId: number, key: string) => boolean;
+  readonly getAllUserState: (userId: number) => Record<string, unknown>;
+  readonly clearUserState: (userId: number) => number;
 }
 
 export const createRepositories = (
@@ -1103,6 +1170,38 @@ export const createRepositories = (
       return getPromptById(id) ?? getPromptByShortId(id);
     });
 
+  const expirePromptIfPending = (
+    id: string,
+    options?: {
+      readonly chatId?: number | undefined;
+      readonly nowMs?: number | undefined;
+    }
+  ): PromptRecord | null =>
+    transaction(() => {
+      const nowMs = options?.nowMs ?? Date.now();
+      const result =
+        options?.chatId === undefined
+          ? db
+              .prepare(
+                `UPDATE prompts
+                 SET status = 'timed_out', updated_at = ?
+                 WHERE (id = ? OR short_id = ?) AND status = 'pending'`
+              )
+              .run(nowMs, id, id)
+          : db
+              .prepare(
+                `UPDATE prompts
+                 SET status = 'timed_out', updated_at = ?
+                 WHERE (id = ? OR short_id = ?) AND chat_id = ? AND status = 'pending'`
+              )
+              .run(nowMs, id, id, options.chatId);
+
+      if (result.changes === 0) {
+        return null;
+      }
+      return getPromptById(id) ?? getPromptByShortId(id);
+    });
+
   const cancelAllPendingPrompts = (options?: {
     readonly chatId?: number | undefined;
     readonly nowMs?: number | undefined;
@@ -1223,6 +1322,98 @@ export const createRepositories = (
       return expired;
     });
 
+  const getUserState = (userId: number, key: string): unknown => {
+    if (!Number.isSafeInteger(userId) || userId <= 0) {
+      return undefined;
+    }
+    const trimmed = key.trim();
+    if (trimmed.length === 0) {
+      return undefined;
+    }
+    const row = db
+      .prepare(
+        "SELECT value_json FROM user_state WHERE user_id = ? AND key = ?"
+      )
+      .get(userId, trimmed);
+    if (!isRecord(row) || typeof row.value_json !== "string") {
+      return undefined;
+    }
+    try {
+      return JSON.parse(row.value_json) as unknown;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const setUserState = (
+    userId: number,
+    key: string,
+    value: unknown,
+    nowMs: number = Date.now()
+  ): void => {
+    validateUserStateUserId(userId);
+    const normalizedKey = normalizeUserStateKey(key);
+    const valueJson = serializeUserStateValue(value);
+    db.prepare(
+      `INSERT INTO user_state (user_id, key, value_json, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(user_id, key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_at = excluded.updated_at`
+    ).run(userId, normalizedKey, valueJson, nowMs);
+  };
+
+  const deleteUserState = (userId: number, key: string): boolean => {
+    if (!Number.isSafeInteger(userId) || userId <= 0) {
+      return false;
+    }
+    const trimmed = key.trim();
+    if (trimmed.length === 0) {
+      return false;
+    }
+    const result = db
+      .prepare("DELETE FROM user_state WHERE user_id = ? AND key = ?")
+      .run(userId, trimmed);
+    return Number(result.changes) > 0;
+  };
+
+  const getAllUserState = (userId: number): Record<string, unknown> => {
+    if (!Number.isSafeInteger(userId) || userId <= 0) {
+      return {};
+    }
+    const rows = db
+      .prepare(
+        "SELECT key, value_json FROM user_state WHERE user_id = ? ORDER BY key ASC"
+      )
+      .all(userId);
+    const result: Record<string, unknown> = {};
+    for (const row of rows) {
+      if (
+        !isRecord(row) ||
+        typeof row.key !== "string" ||
+        typeof row.value_json !== "string"
+      ) {
+        continue;
+      }
+      try {
+        result[row.key] = JSON.parse(row.value_json) as unknown;
+      } catch {
+        // Ignore corrupted JSON entries
+      }
+    }
+    return result;
+  };
+
+  const clearUserState = (userId: number): number => {
+    if (!Number.isSafeInteger(userId) || userId <= 0) {
+      return 0;
+    }
+    const result = db
+      .prepare("DELETE FROM user_state WHERE user_id = ?")
+      .run(userId);
+    return Number(result.changes);
+  };
+
   return {
     getState,
     setState,
@@ -1261,8 +1452,14 @@ export const createRepositories = (
     listPendingUnrepliedPrompts,
     answerPromptIfPending,
     cancelPromptIfPending,
+    expirePromptIfPending,
     cancelAllPendingPrompts,
     deletePrompt,
     expireDuePrompts,
+    getUserState,
+    setUserState,
+    deleteUserState,
+    getAllUserState,
+    clearUserState,
   };
 };

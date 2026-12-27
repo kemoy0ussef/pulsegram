@@ -1,3 +1,6 @@
+import type { BotExtensionInput } from "../bot/builder.js";
+import type { InlineButtonSpec } from "../bot/buttons.js";
+import type { ConnectBotOptions, ConnectedBot } from "../bot/remote-client.js";
 import type { Logger } from "../core/logger.js";
 import type { ReplyMatcher } from "../core/matchers.js";
 import type {
@@ -56,6 +59,7 @@ export interface SendOptions {
   readonly dedupeKey?: string | undefined;
   readonly cooldownMs?: number | undefined;
   readonly buttons?: readonly ButtonInput[] | undefined;
+  readonly inlineButtons?: readonly (readonly InlineButtonSpec[])[] | undefined;
   readonly ttlMs?: number | undefined;
   readonly allowUnreplied?: boolean | undefined;
   readonly editOnClose?: boolean | undefined;
@@ -84,6 +88,7 @@ export interface SendFileOptions {
   readonly dedupeKey?: string | undefined;
   readonly cooldownMs?: number | undefined;
   readonly buttons?: readonly ButtonInput[] | undefined;
+  readonly inlineButtons?: readonly (readonly InlineButtonSpec[])[] | undefined;
   readonly ttlMs?: number | undefined;
   readonly allowUnreplied?: boolean | undefined;
   readonly editOnClose?: boolean | undefined;
@@ -120,6 +125,7 @@ export interface BroadcastResult {
 export interface EditOptions {
   readonly to: ReceiverTarget;
   readonly parseMode?: TelegramParseMode | null | undefined;
+  readonly inlineButtons?: readonly (readonly InlineButtonSpec[])[] | undefined;
 }
 
 export interface DeleteOptions {
@@ -277,4 +283,8 @@ export interface PulsegramClient {
     handlers: SubscribeHandlers,
     signal?: AbortSignal
   ) => Unsubscribe;
+  readonly attachBot: (
+    bot: BotExtensionInput,
+    options?: Omit<ConnectBotOptions, "hubUrl" | "hubSecret" | "dataDir">
+  ) => Promise<ConnectedBot>;
 }

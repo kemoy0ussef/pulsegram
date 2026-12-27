@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export const LATEST_SCHEMA_VERSION = 1;
+export const LATEST_SCHEMA_VERSION = 2;
 
 const MIGRATION_V1_SQL = `
 CREATE TABLE IF NOT EXISTS bot_state (
@@ -88,6 +88,18 @@ CREATE INDEX IF NOT EXISTS idx_prompts_tg_msg ON prompts(telegram_message_id);
 CREATE INDEX IF NOT EXISTS idx_prompts_chat_tg_msg ON prompts(chat_id, telegram_message_id);
 `;
 
+const MIGRATION_V2_SQL = `
+CREATE TABLE IF NOT EXISTS user_state (
+  user_id INTEGER NOT NULL,
+  key TEXT NOT NULL,
+  value_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_state_user_id ON user_state(user_id);
+`;
+
 const getUserVersion = (db: DatabaseSync): number => {
   const row = db.prepare("PRAGMA user_version").get();
   if (
@@ -102,18 +114,30 @@ const getUserVersion = (db: DatabaseSync): number => {
 };
 
 export const runMigrations = (db: DatabaseSync): number => {
-  const currentVersion = getUserVersion(db);
+  let currentVersion = getUserVersion(db);
   if (currentVersion < 1) {
     db.exec("BEGIN IMMEDIATE");
     try {
       db.exec(MIGRATION_V1_SQL);
       db.exec("PRAGMA user_version = 1");
       db.exec("COMMIT");
+      currentVersion = 1;
     } catch (error) {
       db.exec("ROLLBACK");
       throw error;
     }
-    return 1;
+  }
+  if (currentVersion < 2) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec(MIGRATION_V2_SQL);
+      db.exec("PRAGMA user_version = 2");
+      db.exec("COMMIT");
+      currentVersion = 2;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
   }
   return currentVersion;
 };

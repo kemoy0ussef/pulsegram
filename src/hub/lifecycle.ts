@@ -364,6 +364,7 @@ export interface EnsureDaemonOptions {
   readonly cliEntryPath: string;
   readonly startupTimeoutMs?: number | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly extensionPath?: string | undefined;
 }
 
 /**
@@ -422,19 +423,31 @@ export const ensureDaemonRunning = async (
       if (config.hubSecret !== undefined && config.hubSecret.length > 0) {
         forwardedEnv.PULSEGRAM_HUB_SECRET = config.hubSecret;
       }
-      const child = spawn(
-        process.execPath,
-        [options.cliEntryPath, "daemon", "start", "--foreground"],
-        {
-          detached: true,
-          windowsHide: true,
-          stdio: "ignore",
-          env: {
-            ...forwardedEnv,
-            ...options.env,
-          },
-        }
-      );
+      const spawnArgs = [
+        options.cliEntryPath,
+        "daemon",
+        "start",
+        "--foreground",
+      ];
+      if (
+        options.extensionPath !== undefined &&
+        options.extensionPath.trim().length > 0
+      ) {
+        const resolvedExtensionPath = path.resolve(
+          options.extensionPath.trim()
+        );
+        spawnArgs.push("--extension", resolvedExtensionPath);
+        forwardedEnv.PULSEGRAM_BOT_EXTENSION = resolvedExtensionPath;
+      }
+      const child = spawn(process.execPath, spawnArgs, {
+        detached: true,
+        windowsHide: true,
+        stdio: "ignore",
+        env: {
+          ...forwardedEnv,
+          ...options.env,
+        },
+      });
       child.unref();
     } catch (error) {
       releaseDaemonLock(config.dataDir, process.pid);
