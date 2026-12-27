@@ -6,7 +6,6 @@ import {
   loadConfigFile,
   saveConfigFile,
 } from "../core/config.js";
-import { formatDuration } from "../core/duration.js";
 import {
   escapeHtml,
   splitCaptionForTelegram,
@@ -37,7 +36,6 @@ import type {
   TelegramUser,
 } from "../telegram/types.js";
 import {
-  buildHelpHtml,
   buildMainReplyKeyboard,
   handleCommandCallback,
   handleOwnerCommand,
@@ -45,6 +43,12 @@ import {
   resolveCommandFromText,
 } from "./commands.js";
 import type { HubEventBus } from "./events.js";
+import {
+  formatArabicDuration,
+  TG_MESSAGES,
+  TG_PROMPT_FOOTERS,
+  TG_TOASTS,
+} from "./messages.js";
 
 const START_COMMAND_PATTERN =
   /^\/start(?:@[a-zA-Z0-9_]+)?(?:\s+(?<password>.*))?$/su;
@@ -297,7 +301,7 @@ export const createUpdateRouter = (
     }
     if (Date.now() >= existing.expiresAt) {
       await clearAwaitingNewPassword(chatId, {
-        updatedHtml: "Password change expired.",
+        updatedHtml: TG_MESSAGES.passwordExpiredHtml,
       });
       return false;
     }
@@ -314,7 +318,7 @@ export const createUpdateRouter = (
     }
     if (Date.now() >= existing.expiresAt) {
       await clearAwaitingNewPassword(chatId, {
-        updatedHtml: "Password change expired.",
+        updatedHtml: TG_MESSAGES.passwordExpiredHtml,
       });
       return false;
     }
@@ -472,14 +476,16 @@ export const createUpdateRouter = (
         });
         await telegram.sendMessage({
           chatId: msg.chat.id,
-          text: `Too many invalid attempts. Please wait ${formatDuration(PASSWORD_LOCKOUT_MS)} and send /start again.`,
+          text: TG_MESSAGES.registrationLockoutHtml(
+            formatArabicDuration(PASSWORD_LOCKOUT_MS)
+          ),
           parseMode: "HTML",
         });
         return;
       }
       await telegram.sendMessage({
         chatId: msg.chat.id,
-        text: "Invalid password. Please try again.",
+        text: TG_MESSAGES.registrationInvalidPasswordHtml,
         parseMode: "HTML",
       });
       return;
@@ -500,7 +506,7 @@ export const createUpdateRouter = (
 
     await telegram.sendMessage({
       chatId: msg.chat.id,
-      text: `You are now registered! Your user ID is <code>${String(receiver.userId)}</code>.\n\n${buildHelpHtml()}`,
+      text: TG_MESSAGES.registrationSuccessHtml(receiver.userId),
       isPreformattedHtml: true,
       parseMode: "HTML",
       replyMarkup: buildMainReplyKeyboard(isAdminUser(receiver.userId)),
@@ -546,7 +552,7 @@ export const createUpdateRouter = (
       repos.setAwaitingPassword(user.id, true);
       await telegram.sendMessage({
         chatId: msg.chat.id,
-        text: "Welcome! Please send the registration password to subscribe.",
+        text: TG_MESSAGES.registrationWelcomeHtml,
         parseMode: "HTML",
       });
       return;
@@ -623,7 +629,7 @@ export const createUpdateRouter = (
         events,
         logger,
         markPromptCancelledOnTelegram: async (prompt) => {
-          await markPromptClosedOnTelegram(prompt, "<b>Cancelled</b>");
+          await markPromptClosedOnTelegram(prompt, TG_PROMPT_FOOTERS.cancelled);
         },
         startAwaitingNewPassword,
         clearAwaitingNewPassword,
@@ -642,7 +648,7 @@ export const createUpdateRouter = (
     if (parsed === null) {
       await telegram.answerCallbackQuery({
         callbackQueryId: callbackQuery.id,
-        text: "Unrecognized button action.",
+        text: TG_TOASTS.unrecognizedButton,
       });
       return;
     }
@@ -656,7 +662,7 @@ export const createUpdateRouter = (
     ) {
       await telegram.answerCallbackQuery({
         callbackQueryId: callbackQuery.id,
-        text: "This prompt is no longer active.",
+        text: TG_TOASTS.promptInactive,
       });
       if (callbackQuery.message !== undefined) {
         await stripStaleButtons(
@@ -677,7 +683,7 @@ export const createUpdateRouter = (
     if (answered === null) {
       await telegram.answerCallbackQuery({
         callbackQueryId: callbackQuery.id,
-        text: "This prompt was already closed.",
+        text: TG_TOASTS.promptAlreadyClosed,
       });
       if (callbackQuery.message !== undefined) {
         await stripStaleButtons(
@@ -690,7 +696,7 @@ export const createUpdateRouter = (
 
     await telegram.answerCallbackQuery({
       callbackQueryId: callbackQuery.id,
-      text: `Selected: ${chosenButton.label}`,
+      text: TG_TOASTS.selectedOption(chosenButton.label),
     });
 
     const inbound = repos.insertMessage({
@@ -706,7 +712,7 @@ export const createUpdateRouter = (
 
     await markPromptClosedOnTelegram(
       answered,
-      `<b>Selected:</b> ${escapeHtml(chosenButton.label)}`
+      TG_PROMPT_FOOTERS.selected(escapeHtml(chosenButton.label))
     );
   };
 
@@ -807,12 +813,12 @@ export const createUpdateRouter = (
       parsedCommand.args.trim().length === 0
     ) {
       const edited = await clearAwaitingNewPassword(userId, {
-        updatedHtml: "Password change cancelled.",
+        updatedHtml: TG_MESSAGES.passwordCancelledHtml,
       });
       if (!edited) {
         await telegram.sendMessage({
           chatId: msg.chat.id,
-          text: "Password change cancelled.",
+          text: TG_MESSAGES.passwordCancelledHtml,
           parseMode: "HTML",
         });
       }
@@ -826,7 +832,7 @@ export const createUpdateRouter = (
           parsedCommand.cmd === "setpassword");
       if (!isPasswordCommand) {
         await clearAwaitingNewPassword(userId, {
-          updatedHtml: "Password change cancelled.",
+          updatedHtml: TG_MESSAGES.passwordCancelledHtml,
         });
       }
       return false;
@@ -837,18 +843,18 @@ export const createUpdateRouter = (
     if (trimmed.length === 0) {
       await telegram.sendMessage({
         chatId: msg.chat.id,
-        text: "Password cannot be empty. Send a new password or tap Cancel.",
+        text: TG_MESSAGES.passwordEmptyHtml,
         parseMode: "HTML",
       });
       return true;
     }
     updateRegistrationPassword(trimmed);
     await clearAwaitingNewPassword(userId, {
-      updatedHtml: "<b>Change Registration Password</b>\nPassword updated.",
+      updatedHtml: TG_MESSAGES.passwordUpdatedEditHtml,
     });
     await telegram.sendMessage({
       chatId: msg.chat.id,
-      text: "Registration password updated. New subscribers will need the new password to register.",
+      text: TG_MESSAGES.passwordUpdatedMessageHtml,
       parseMode: "HTML",
     });
     return true;
@@ -890,7 +896,7 @@ export const createUpdateRouter = (
         events,
         logger,
         markPromptCancelledOnTelegram: async (prompt) => {
-          await markPromptClosedOnTelegram(prompt, "<b>Cancelled</b>");
+          await markPromptClosedOnTelegram(prompt, TG_PROMPT_FOOTERS.cancelled);
         },
         startAwaitingNewPassword,
         clearAwaitingNewPassword,
@@ -926,7 +932,7 @@ export const createUpdateRouter = (
       events.emit("prompt.updated", answeredPrompt);
       await markPromptClosedOnTelegram(
         answeredPrompt,
-        `<b>Answered:</b> ${escapeHtml(text)}`
+        TG_PROMPT_FOOTERS.answered(escapeHtml(text))
       );
       return;
     }
@@ -934,7 +940,7 @@ export const createUpdateRouter = (
     if (ambiguousCount > 1) {
       await telegram.sendMessage({
         chatId: msg.chat.id,
-        text: `<b>${String(ambiguousCount)} prompts are waiting for a reply.</b> Please tap an inline button or swipe-reply directly to the prompt you want to answer (or send /pending).`,
+        text: TG_MESSAGES.ambiguousPromptsHtml(ambiguousCount),
         isPreformattedHtml: true,
         parseMode: "HTML",
       });

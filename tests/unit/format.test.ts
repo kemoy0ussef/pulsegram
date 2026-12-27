@@ -4,6 +4,7 @@ import {
   chunkTextForTelegram,
   escapeHtml,
   formatAlertHtmlChunks,
+  formatAlertPlainText,
   splitCaptionForTelegram,
   TELEGRAM_MAX_CAPTION_LENGTH,
   TELEGRAM_MAX_MESSAGE_LENGTH,
@@ -40,11 +41,36 @@ describe("format utilities", () => {
 
     expect(chunks).toHaveLength(1);
     const [html] = chunks;
-    expect(html).toContain("🚨 <b>CRITICAL — Database Down</b>");
-    expect(html).toContain("<i>Source: pg-monitor</i>");
+    expect(html).toContain("🚨 <b>طوارئ — Database Down</b>");
+    expect(html).toContain("<i>المصدر: pg-monitor</i>");
     expect(html).toContain("Primary node &lt;db-1&gt; failed health check");
     expect(html).toContain("• <b>host:</b> <code>db-1.internal</code>");
-    expect(html).toContain("+4 duplicate alerts suppressed during cooldown");
+    expect(html).toContain("(+4 إشعارات مكررة تم تجاهلها مؤقتاً)");
+  });
+
+  it("formats singular suppressed count and plain text alerts in Egyptian Arabic", () => {
+    const htmlChunks = formatAlertHtmlChunks({
+      level: "success",
+      title: "Deploy Done",
+      source: "ci-runner",
+      text: "All checks passed",
+      suppressedCount: 1,
+    });
+    expect(htmlChunks).toHaveLength(1);
+    expect(htmlChunks[0]).toContain("✅ <b>تمام — Deploy Done</b>");
+    expect(htmlChunks[0]).toContain("<i>المصدر: ci-runner</i>");
+    expect(htmlChunks[0]).toContain("(+1 إشعار مكرر تم تجاهله مؤقتاً)");
+
+    const plain = formatAlertPlainText({
+      level: "error",
+      title: "Build Failed",
+      source: "ci-runner",
+      text: "Exit code 1",
+      suppressedCount: 1,
+    });
+    expect(plain).toContain("[خطأ] Build Failed");
+    expect(plain).toContain("المصدر: ci-runner");
+    expect(plain).toContain("(+1 إشعار مكرر تم تجاهله مؤقتاً)");
   });
 
   it("splits oversized alert bodies across multiple valid HTML chunks", () => {
@@ -62,7 +88,7 @@ describe("format utilities", () => {
     });
 
     expect(chunks.length).toBeGreaterThan(1);
-    expect(chunks[0]).toContain("⚠️ <b>WARN — Long Report</b>");
+    expect(chunks[0]).toContain("⚠️ <b>تحذير — Long Report</b>");
     expect(chunks.at(-1)).toContain("• <b>status:</b> <code>partial</code>");
     for (const chunk of chunks) {
       expect(chunk.length).toBeLessThanOrEqual(TELEGRAM_MAX_MESSAGE_LENGTH);

@@ -1,4 +1,4 @@
-import { formatDuration, parseDuration } from "../core/duration.js";
+import { parseDuration } from "../core/duration.js";
 import { escapeHtml, TELEGRAM_MAX_MESSAGE_LENGTH } from "../core/format.js";
 import type { Logger } from "../core/logger.js";
 import type { PromptRecord, ReceiverRecord } from "../core/types.js";
@@ -15,6 +15,18 @@ import type {
   TelegramCallbackQuery,
 } from "../telegram/types.js";
 import type { HubEventBus } from "./events.js";
+import {
+  formatArabicDuration,
+  INPUT_FIELD_PLACEHOLDER,
+  LEGACY_MENU_BUTTON_LABELS,
+  MENU_BUTTON_LABELS,
+  START_COMMAND_DESCRIPTION,
+  TG_BUTTONS,
+  TG_MESSAGES,
+  TG_TOASTS,
+} from "./messages.js";
+
+export { MENU_BUTTON_LABELS } from "./messages.js";
 
 const COMMAND_PATTERN =
   /^\/(?<cmd>[a-zA-Z0-9_]+)(?:@[a-zA-Z0-9_]+)?(?:\s+(?<args>.*))?$/su;
@@ -22,26 +34,19 @@ const COMMAND_PATTERN =
 const MAX_PENDING_CANCEL_BUTTONS = 10;
 const MAX_SUBSCRIBER_REMOVE_BUTTONS = 10;
 
-const MENU_BUTTON_LABELS = {
-  status: "📊 Status",
-  pending: "📋 Pending",
-  mute: "🔕 Mute",
-  unmute: "🔔 Unmute",
-  history: "🕘 History",
-  leave: "🚪 Leave",
-  subscribers: "👥 Subscribers",
-  password: "🔑 Password",
-} as const;
-
 const MENU_BUTTON_TO_CMD = new Map<string, string>([
   [MENU_BUTTON_LABELS.status, "status"],
-  [MENU_BUTTON_LABELS.pending, "pending"],
   [MENU_BUTTON_LABELS.mute, "mute"],
   [MENU_BUTTON_LABELS.unmute, "unmute"],
-  [MENU_BUTTON_LABELS.history, "history"],
   [MENU_BUTTON_LABELS.leave, "leave_prompt"],
   [MENU_BUTTON_LABELS.subscribers, "subscribers"],
   [MENU_BUTTON_LABELS.password, "password"],
+  [LEGACY_MENU_BUTTON_LABELS.status, "status"],
+  [LEGACY_MENU_BUTTON_LABELS.mute, "mute"],
+  [LEGACY_MENU_BUTTON_LABELS.unmute, "unmute"],
+  [LEGACY_MENU_BUTTON_LABELS.leave, "leave_prompt"],
+  [LEGACY_MENU_BUTTON_LABELS.subscribers, "subscribers"],
+  [LEGACY_MENU_BUTTON_LABELS.password, "password"],
 ]);
 
 const KNOWN_OWNER_COMMANDS = new Set([
@@ -64,28 +69,39 @@ const KNOWN_OWNER_COMMANDS = new Set([
 ]);
 
 export const DEFAULT_BOT_COMMANDS: readonly TelegramBotCommand[] = [
-  { command: "start", description: "Open menu or register" },
+  { command: "start", description: START_COMMAND_DESCRIPTION },
 ];
 
 export const buildMainReplyKeyboard = (
   isAdmin = false
 ): ReplyKeyboardMarkup => {
-  const keyboard: { readonly text: string }[][] = [
-    [{ text: MENU_BUTTON_LABELS.status }, { text: MENU_BUTTON_LABELS.pending }],
-    [{ text: MENU_BUTTON_LABELS.mute }, { text: MENU_BUTTON_LABELS.unmute }],
-    [{ text: MENU_BUTTON_LABELS.history }, { text: MENU_BUTTON_LABELS.leave }],
-  ];
-  if (isAdmin) {
-    keyboard.push([
-      { text: MENU_BUTTON_LABELS.subscribers },
-      { text: MENU_BUTTON_LABELS.password },
-    ]);
-  }
+  const keyboard: { readonly text: string }[][] = isAdmin
+    ? [
+        [
+          { text: MENU_BUTTON_LABELS.mute },
+          { text: MENU_BUTTON_LABELS.unmute },
+        ],
+        [
+          { text: MENU_BUTTON_LABELS.status },
+          { text: MENU_BUTTON_LABELS.subscribers },
+        ],
+        [
+          { text: MENU_BUTTON_LABELS.password },
+          { text: MENU_BUTTON_LABELS.leave },
+        ],
+      ]
+    : [
+        [
+          { text: MENU_BUTTON_LABELS.mute },
+          { text: MENU_BUTTON_LABELS.unmute },
+        ],
+        [{ text: MENU_BUTTON_LABELS.leave }],
+      ];
   return {
     keyboard,
     is_persistent: true,
     resize_keyboard: true,
-    input_field_placeholder: "Choose a command or reply...",
+    input_field_placeholder: INPUT_FIELD_PLACEHOLDER,
   };
 };
 
@@ -184,28 +200,28 @@ const isMessageNotModifiedError = (error: unknown): boolean =>
   error.statusCode === 400 &&
   /message is not modified/iu.test(error.description);
 
-export const buildHelpHtml = (): string =>
-  [
-    "<b>Pulsegram Menu</b>",
-    "Use the buttons below or tap the <b>≡ Menu</b> button anytime.",
-  ].join("\n");
+export const buildHelpHtml = (): string => TG_MESSAGES.helpHtml;
 
 const buildStatusView = (ctx: CommandContext): CommandView => {
-  const uptime = formatDuration(Date.now() - ctx.startedAtMs);
+  const uptime = formatArabicDuration(Date.now() - ctx.startedAtMs);
   const pending = ctx.repos.countPendingPrompts(ctx.chatId);
   const mutedUntil = ctx.repos.getReceiverMutedUntil(ctx.chatId);
-  const muteNote =
+  const mutedFor =
     mutedUntil !== null && mutedUntil > Date.now()
-      ? `\nMuted for ${formatDuration(mutedUntil - Date.now())}`
-      : "";
+      ? formatArabicDuration(mutedUntil - Date.now())
+      : undefined;
 
   return {
-    html: `<b>Pong!</b>\nUptime: <code>${uptime}</code>\nYour pending prompts: <code>${String(pending)}</code>${muteNote}`,
+    html: TG_MESSAGES.statusHtml({
+      uptime,
+      pendingCount: pending,
+      mutedFor,
+    }),
     replyMarkup: {
       inline_keyboard: [
         [
           {
-            text: "↻ Refresh",
+            text: TG_BUTTONS.refresh,
             callback_data: encodeCommandCallback({ kind: "status" }),
           },
         ],
@@ -222,12 +238,12 @@ const buildPendingView = (ctx: CommandContext): CommandView => {
   });
   if (pending.length === 0) {
     return {
-      html: "No pending prompts.",
+      html: TG_MESSAGES.pendingEmptyHtml,
       replyMarkup: {
         inline_keyboard: [
           [
             {
-              text: "↻ Refresh",
+              text: TG_BUTTONS.refresh,
               callback_data: encodeCommandCallback({ kind: "pending" }),
             },
           ],
@@ -242,8 +258,10 @@ const buildPendingView = (ctx: CommandContext): CommandView => {
     const src = p.source === null ? "" : ` [${escapeHtml(p.source)}]`;
     const exp =
       p.expiresAt === null
-        ? "no expiry"
-        : `expires in ${formatDuration(Math.max(0, p.expiresAt - nowMs))}`;
+        ? TG_MESSAGES.pendingNoExpiry
+        : TG_MESSAGES.pendingExpiresIn(
+            formatArabicDuration(Math.max(0, p.expiresAt - nowMs))
+          );
     return `• <code>${escapeHtml(p.shortId)}</code>${src} — ${escapeHtml(preview)} (<i>${exp}</i>)`;
   });
 
@@ -265,18 +283,18 @@ const buildPendingView = (ctx: CommandContext): CommandView => {
   const footerRow: InlineKeyboardButton[] = [];
   if (pending.length > 1) {
     footerRow.push({
-      text: "✕ Cancel All",
+      text: TG_BUTTONS.cancelAll,
       callback_data: encodeCommandCallback({ kind: "cancel_all" }),
     });
   }
   footerRow.push({
-    text: "↻ Refresh",
+    text: TG_BUTTONS.refresh,
     callback_data: encodeCommandCallback({ kind: "pending" }),
   });
   rows.push(footerRow);
 
   return {
-    html: `<b>Pending Prompts (${String(pending.length)})</b>\n${lines.join("\n")}`,
+    html: `${TG_MESSAGES.pendingHeaderHtml(pending.length)}\n${lines.join("\n")}`,
     replyMarkup: { inline_keyboard: rows },
   };
 };
@@ -285,35 +303,37 @@ const buildMuteMenuView = (ctx: CommandContext): CommandView => {
   const mutedUntil = ctx.repos.getReceiverMutedUntil(ctx.chatId);
   const isMuted = mutedUntil !== null && mutedUntil > Date.now();
   const statusLine = isMuted
-    ? `Currently muted for <b>${formatDuration(mutedUntil - Date.now())}</b>.\n`
+    ? TG_MESSAGES.muteCurrentlyMutedLine(
+        formatArabicDuration(mutedUntil - Date.now())
+      )
     : "";
 
   const rows: InlineKeyboardButton[][] = [
     [
       {
-        text: "15m",
+        text: TG_BUTTONS.muteDurations["15m"],
         callback_data: encodeCommandCallback({ kind: "mute", duration: "15m" }),
       },
       {
-        text: "30m",
+        text: TG_BUTTONS.muteDurations["30m"],
         callback_data: encodeCommandCallback({ kind: "mute", duration: "30m" }),
       },
       {
-        text: "1h",
+        text: TG_BUTTONS.muteDurations["1h"],
         callback_data: encodeCommandCallback({ kind: "mute", duration: "1h" }),
       },
     ],
     [
       {
-        text: "2h",
+        text: TG_BUTTONS.muteDurations["2h"],
         callback_data: encodeCommandCallback({ kind: "mute", duration: "2h" }),
       },
       {
-        text: "8h",
+        text: TG_BUTTONS.muteDurations["8h"],
         callback_data: encodeCommandCallback({ kind: "mute", duration: "8h" }),
       },
       {
-        text: "24h",
+        text: TG_BUTTONS.muteDurations["24h"],
         callback_data: encodeCommandCallback({ kind: "mute", duration: "24h" }),
       },
     ],
@@ -322,14 +342,14 @@ const buildMuteMenuView = (ctx: CommandContext): CommandView => {
   if (isMuted) {
     rows.push([
       {
-        text: "🔔 Unmute Now",
+        text: TG_BUTTONS.unmuteNow,
         callback_data: encodeCommandCallback({ kind: "unmute" }),
       },
     ]);
   }
 
   return {
-    html: `${statusLine}Choose how long to mute non-critical alerts:`,
+    html: `${statusLine}${TG_MESSAGES.mutePromptLine}`,
     replyMarkup: { inline_keyboard: rows },
   };
 };
@@ -337,41 +357,44 @@ const buildMuteMenuView = (ctx: CommandContext): CommandView => {
 const buildHistoryView = (ctx: CommandContext, count: number): CommandView => {
   const recent = ctx.repos.listMessages({ chatId: ctx.chatId, limit: count });
   const selectorRow: InlineKeyboardButton[] = [5, 10, 20].map((n) => ({
-    text: n === count ? `• Last ${String(n)} •` : `Last ${String(n)}`,
+    text: TG_BUTTONS.historyCount(n, n === count),
     callback_data: encodeCommandCallback({ kind: "history", count: n }),
   }));
 
   if (recent.length === 0) {
     return {
-      html: "No message history yet.",
+      html: TG_MESSAGES.historyEmptyHtml,
       replyMarkup: { inline_keyboard: [selectorRow] },
     };
   }
 
   const lines = recent.map((m) => {
     const dir = m.direction === "inbound" ? "<-" : "->";
-    const text = (m.text ?? "[media]").replaceAll("\n", " ");
+    const text = (m.text ?? TG_MESSAGES.historyMediaPlaceholder).replaceAll(
+      "\n",
+      " "
+    );
     const preview = text.length > 80 ? `${text.slice(0, 77)}...` : text;
     return `${dir} ${escapeHtml(preview)}`;
   });
 
   return {
-    html: `<b>Recent History (${String(recent.length)})</b>\n${lines.join("\n")}`,
+    html: `${TG_MESSAGES.historyHeaderHtml(recent.length)}\n${lines.join("\n")}`,
     replyMarkup: { inline_keyboard: [selectorRow] },
   };
 };
 
 const buildLeaveConfirmView = (): CommandView => ({
-  html: "<b>Leave Pulsegram?</b>\nYou will be unregistered and all of your pending prompts will be cancelled.",
+  html: TG_MESSAGES.leaveConfirmHtml,
   replyMarkup: {
     inline_keyboard: [
       [
         {
-          text: "Confirm Leave",
+          text: TG_BUTTONS.confirmLeave,
           callback_data: encodeCommandCallback({ kind: "leave_yes" }),
         },
         {
-          text: "Cancel",
+          text: TG_BUTTONS.cancel,
           callback_data: encodeCommandCallback({ kind: "leave_cancel" }),
         },
       ],
@@ -402,12 +425,15 @@ const formatSubscriberLine = (
   const handle =
     cleanUsername.length > 0
       ? `@${escapeHtml(cleanUsername)}`
-      : "(no @username)";
+      : TG_MESSAGES.subscriberNoUsername;
   const name = [r.firstName, r.lastName].filter(Boolean).join(" ").trim();
   const nameTag = name.length > 0 ? ` (${escapeHtml(name)})` : "";
-  const adminTag = r.userId === adminChatId ? " <b>[admin]</b>" : "";
+  const adminTag =
+    r.userId === adminChatId ? TG_MESSAGES.subscriberAdminTag : "";
   const muteTag =
-    r.mutedUntil !== null && r.mutedUntil > nowMs ? " <i>[muted]</i>" : "";
+    r.mutedUntil !== null && r.mutedUntil > nowMs
+      ? TG_MESSAGES.subscriberMutedTag
+      : "";
   return `• <code>${String(r.userId)}</code> ${handle}${nameTag}${adminTag}${muteTag}`;
 };
 
@@ -415,12 +441,12 @@ const buildSubscribersView = (ctx: CommandContext): CommandView => {
   const receivers = ctx.repos.listReceivers();
   if (receivers.length === 0) {
     return {
-      html: "No registered subscribers.",
+      html: TG_MESSAGES.subscribersEmptyHtml,
       replyMarkup: {
         inline_keyboard: [
           [
             {
-              text: "↻ Refresh",
+              text: TG_BUTTONS.refresh,
               callback_data: encodeCommandCallback({ kind: "subs" }),
             },
           ],
@@ -457,15 +483,15 @@ const buildSubscribersView = (ctx: CommandContext): CommandView => {
 
   rows.push([
     {
-      text: "↻ Refresh",
+      text: TG_BUTTONS.refresh,
       callback_data: encodeCommandCallback({ kind: "subs" }),
     },
   ]);
 
-  const header = `<b>Subscribers (${String(receivers.length)})</b>`;
+  const header = TG_MESSAGES.subscribersHeaderHtml(receivers.length);
   const hintLine =
     allRemovable.length > MAX_SUBSCRIBER_REMOVE_BUTTONS
-      ? "\n\n<i>Use /remove &lt;id|@username&gt; to remove subscribers not listed on buttons.</i>"
+      ? TG_MESSAGES.subscribersOverflowHintHtml
       : "";
   const maxLinesBudget = Math.max(
     64,
@@ -483,7 +509,7 @@ const buildSubscribersView = (ctx: CommandContext): CommandView => {
   }
   const omittedCount = lines.length - includedLines.length;
   if (omittedCount > 0) {
-    includedLines.push(`… and ${String(omittedCount)} more`);
+    includedLines.push(TG_MESSAGES.subscribersOmittedLine(omittedCount));
   }
 
   return {
@@ -502,7 +528,7 @@ const buildRemoveSubscriberConfirmView = (
   const handle =
     cleanUsername.length > 0
       ? `@${escapeHtml(cleanUsername)}`
-      : "(no @username)";
+      : TG_MESSAGES.subscriberNoUsername;
   const name = [receiver.firstName, receiver.lastName]
     .filter(Boolean)
     .join(" ")
@@ -510,23 +536,23 @@ const buildRemoveSubscriberConfirmView = (
   const nameTag = name.length > 0 ? ` (${escapeHtml(name)})` : "";
 
   return {
-    html: [
-      "<b>Remove subscriber?</b>",
-      `<code>${String(receiver.userId)}</code> ${handle}${nameTag}`,
-      "They will be unregistered (not banned) and can re-register anytime with /start.",
-    ].join("\n"),
+    html: TG_MESSAGES.removeSubscriberConfirmHtml({
+      userId: receiver.userId,
+      handle,
+      nameTag,
+    }),
     replyMarkup: {
       inline_keyboard: [
         [
           {
-            text: "Confirm Remove",
+            text: TG_BUTTONS.confirmRemove,
             callback_data: encodeCommandCallback({
               kind: "rmsub_yes",
               userId: receiver.userId,
             }),
           },
           {
-            text: "Cancel",
+            text: TG_BUTTONS.cancel,
             callback_data: encodeCommandCallback({ kind: "subs" }),
           },
         ],
@@ -536,12 +562,12 @@ const buildRemoveSubscriberConfirmView = (
 };
 
 const buildPasswordPromptView = (): CommandView => ({
-  html: "<b>Change Registration Password</b>\nSend the new registration password as your next message (it will be deleted automatically).",
+  html: TG_MESSAGES.passwordPromptHtml,
   replyMarkup: {
     inline_keyboard: [
       [
         {
-          text: "Cancel",
+          text: TG_BUTTONS.cancel,
           callback_data: encodeCommandCallback({ kind: "pwd_cancel" }),
         },
       ],
@@ -616,7 +642,7 @@ const handleCancel = async (
     const count = await cancelAllForChat(ctx);
     await ctx.telegram.sendMessage({
       chatId: ctx.chatId,
-      text: `Cancelled <b>${String(count)}</b> pending prompt(s).`,
+      text: TG_MESSAGES.cancelAllHtml(count),
       isPreformattedHtml: true,
       parseMode: "HTML",
     });
@@ -629,7 +655,7 @@ const handleCancel = async (
   if (cancelled === null) {
     await ctx.telegram.sendMessage({
       chatId: ctx.chatId,
-      text: `No pending prompt found matching <code>${escapeHtml(target)}</code>.`,
+      text: TG_MESSAGES.cancelNotFoundHtml(escapeHtml(target)),
       isPreformattedHtml: true,
       parseMode: "HTML",
     });
@@ -640,7 +666,7 @@ const handleCancel = async (
   await ctx.markPromptCancelledOnTelegram(cancelled);
   await ctx.telegram.sendMessage({
     chatId: ctx.chatId,
-    text: `Cancelled prompt <code>${escapeHtml(cancelled.shortId)}</code>.`,
+    text: TG_MESSAGES.cancelSingleHtml(escapeHtml(cancelled.shortId)),
     isPreformattedHtml: true,
     parseMode: "HTML",
   });
@@ -656,23 +682,27 @@ const applyMuteDuration = (
   } catch {
     return {
       ok: false,
-      html: `Invalid duration <code>${escapeHtml(arg)}</code>. Try <code>30m</code> or <code>2h</code>.`,
-      toast: "Invalid duration",
+      html: TG_MESSAGES.invalidDurationHtml(escapeHtml(arg)),
+      toast: TG_TOASTS.invalidDuration,
     };
   }
 
   if (durationMs <= 0) {
     ctx.repos.setReceiverMutedUntil(ctx.chatId, null);
-    return { ok: true, html: "Alerts unmuted.", toast: "Alerts unmuted" };
+    return {
+      ok: true,
+      html: TG_MESSAGES.unmutedHtml,
+      toast: TG_TOASTS.unmuted,
+    };
   }
 
   const mutedUntil = Date.now() + durationMs;
   ctx.repos.setReceiverMutedUntil(ctx.chatId, mutedUntil);
-  const formatted = formatDuration(durationMs);
+  const formatted = formatArabicDuration(durationMs);
   return {
     ok: true,
-    html: `Muted non-critical alerts for <b>${formatted}</b>. Critical alerts will still be delivered.`,
-    toast: `Muted for ${formatted}`,
+    html: TG_MESSAGES.mutedConfirmationHtml(formatted),
+    toast: TG_TOASTS.mutedFor(formatted),
   };
 };
 
@@ -699,7 +729,7 @@ const handleUnmute = async (ctx: CommandContext): Promise<void> => {
   ctx.repos.setReceiverMutedUntil(ctx.chatId, null);
   await ctx.telegram.sendMessage({
     chatId: ctx.chatId,
-    text: "Alerts unmuted.",
+    text: TG_MESSAGES.unmutedHtml,
     parseMode: "HTML",
   });
 };
@@ -721,7 +751,7 @@ const handleHistory = async (
 
 const performReceiverLeave = async (ctx: CommandContext): Promise<void> => {
   await ctx.clearAwaitingNewPassword(ctx.chatId, {
-    updatedHtml: "Password change cancelled.",
+    updatedHtml: TG_MESSAGES.passwordCancelledHtml,
   });
   const result = ctx.repos.removeReceiver(ctx.chatId);
   await Promise.all(
@@ -739,7 +769,7 @@ const handleLeave = async (ctx: CommandContext): Promise<void> => {
   await performReceiverLeave(ctx);
   await ctx.telegram.sendMessage({
     chatId: ctx.chatId,
-    text: "You have been unregistered. Send /start to register again.",
+    text: TG_MESSAGES.leaveDoneCommandHtml,
     parseMode: "HTML",
     replyMarkup: { remove_keyboard: true },
   });
@@ -750,7 +780,7 @@ const removeSubscriberByAdmin = async (
   targetUserId: number
 ): Promise<boolean> => {
   await ctx.clearAwaitingNewPassword(targetUserId, {
-    updatedHtml: "Password change cancelled.",
+    updatedHtml: TG_MESSAGES.passwordCancelledHtml,
   });
   const result = ctx.repos.removeReceiver(targetUserId);
   ctx.repos.clearRegistrationAttempt(targetUserId);
@@ -766,7 +796,7 @@ const removeSubscriberByAdmin = async (
       try {
         await ctx.telegram.sendMessage({
           chatId: targetUserId,
-          text: "You have been removed from Pulsegram by an admin. Send /start to register again.",
+          text: TG_MESSAGES.removedByAdminNoticeHtml,
           parseMode: "HTML",
           replyMarkup: { remove_keyboard: true },
         });
@@ -784,9 +814,25 @@ const removeSubscriberByAdmin = async (
 const sendAdminOnlyMessage = async (ctx: CommandContext): Promise<void> => {
   await ctx.telegram.sendMessage({
     chatId: ctx.chatId,
-    text: "This command is restricted to the bot admin.",
+    text: TG_MESSAGES.adminOnlyHtml,
     parseMode: "HTML",
   });
+};
+
+const handleStatusCommand = async (ctx: CommandContext): Promise<void> => {
+  if (!ctx.isAdmin) {
+    await sendAdminOnlyMessage(ctx);
+    return;
+  }
+  await sendView(ctx, buildStatusView(ctx));
+};
+
+const handleSubscribersCommand = async (ctx: CommandContext): Promise<void> => {
+  if (!ctx.isAdmin) {
+    await sendAdminOnlyMessage(ctx);
+    return;
+  }
+  await sendView(ctx, buildSubscribersView(ctx));
 };
 
 const handleRemoveSubscriberCommand = async (
@@ -806,7 +852,7 @@ const handleRemoveSubscriberCommand = async (
   if (receiver === null) {
     await ctx.telegram.sendMessage({
       chatId: ctx.chatId,
-      text: `No registered subscriber found matching <code>${escapeHtml(target)}</code>.`,
+      text: TG_MESSAGES.subscriberNotFoundHtml(escapeHtml(target)),
       isPreformattedHtml: true,
       parseMode: "HTML",
     });
@@ -816,7 +862,10 @@ const handleRemoveSubscriberCommand = async (
   const label = formatSubscriberLabel(receiver);
   await ctx.telegram.sendMessage({
     chatId: ctx.chatId,
-    text: `Removed subscriber <code>${String(receiver.userId)}</code> (${escapeHtml(label)}). They can re-register anytime with /start.`,
+    text: TG_MESSAGES.removedSubscriberConfirmHtml(
+      receiver.userId,
+      escapeHtml(label)
+    ),
     isPreformattedHtml: true,
     parseMode: "HTML",
     replyMarkup:
@@ -839,17 +888,17 @@ const handlePasswordCommand = async (
     }
     ctx.updateRegistrationPassword(newPassword);
     await ctx.clearAwaitingNewPassword(ctx.chatId, {
-      updatedHtml: "<b>Change Registration Password</b>\nPassword updated.",
+      updatedHtml: TG_MESSAGES.passwordUpdatedEditHtml,
     });
     await ctx.telegram.sendMessage({
       chatId: ctx.chatId,
-      text: "Registration password updated. New subscribers will need the new password to register.",
+      text: TG_MESSAGES.passwordUpdatedMessageHtml,
       parseMode: "HTML",
     });
     return;
   }
   await ctx.clearAwaitingNewPassword(ctx.chatId, {
-    updatedHtml: "Password change cancelled.",
+    updatedHtml: TG_MESSAGES.passwordCancelledHtml,
   });
   const promptMessageId = await sendView(ctx, buildPasswordPromptView());
   ctx.startAwaitingNewPassword(ctx.chatId, promptMessageId);
@@ -866,22 +915,31 @@ const answerQuietly = async (
 const handleAdminCallback = async (
   action: Extract<
     CommandCallbackAction,
-    { readonly kind: "subs" | "rmsub" | "rmsub_yes" | "pwd_cancel" }
+    { readonly kind: "status" | "subs" | "rmsub" | "rmsub_yes" | "pwd_cancel" }
   >,
   callbackQuery: TelegramCallbackQuery,
   ctx: CommandContext
 ): Promise<void> => {
   if (!ctx.isAdmin) {
-    await answerQuietly(ctx.telegram, callbackQuery.id, "Admin only.");
+    await answerQuietly(ctx.telegram, callbackQuery.id, TG_TOASTS.adminOnly);
     return;
   }
 
   switch (action.kind) {
+    case "status": {
+      await answerQuietly(
+        ctx.telegram,
+        callbackQuery.id,
+        TG_TOASTS.statusRefreshed
+      );
+      await editCallbackView(ctx, callbackQuery, buildStatusView(ctx));
+      return;
+    }
     case "subs": {
       await answerQuietly(
         ctx.telegram,
         callbackQuery.id,
-        "Subscribers refreshed"
+        TG_TOASTS.subscribersRefreshed
       );
       await editCallbackView(ctx, callbackQuery, buildSubscribersView(ctx));
       return;
@@ -892,7 +950,7 @@ const handleAdminCallback = async (
         await answerQuietly(
           ctx.telegram,
           callbackQuery.id,
-          "Subscriber not found"
+          TG_TOASTS.subscriberNotFound
         );
         await editCallbackView(ctx, callbackQuery, buildSubscribersView(ctx));
         return;
@@ -900,7 +958,7 @@ const handleAdminCallback = async (
       await answerQuietly(
         ctx.telegram,
         callbackQuery.id,
-        `Confirm removing ${formatSubscriberLabel(target)}`
+        TG_TOASTS.confirmRemoveSubscriber(formatSubscriberLabel(target))
       );
       await editCallbackView(
         ctx,
@@ -917,7 +975,9 @@ const handleAdminCallback = async (
       await answerQuietly(
         ctx.telegram,
         callbackQuery.id,
-        removed ? `Removed ${label}` : "Subscriber already removed"
+        removed
+          ? TG_TOASTS.removedSubscriber(label)
+          : TG_TOASTS.subscriberAlreadyRemoved
       );
       await editCallbackView(ctx, callbackQuery, buildSubscribersView(ctx));
       return;
@@ -931,7 +991,7 @@ const handleAdminCallback = async (
         await answerQuietly(
           ctx.telegram,
           callbackQuery.id,
-          "This prompt is already closed."
+          TG_TOASTS.promptAlreadyClosed
         );
         if (callbackQuery.message !== undefined) {
           await ctx.stripStaleButtons(
@@ -941,9 +1001,9 @@ const handleAdminCallback = async (
         }
         return;
       }
-      await answerQuietly(ctx.telegram, callbackQuery.id, "Cancelled");
+      await answerQuietly(ctx.telegram, callbackQuery.id, TG_TOASTS.cancelled);
       await editCallbackView(ctx, callbackQuery, {
-        html: "Password change cancelled.",
+        html: TG_MESSAGES.passwordCancelledHtml,
         replyMarkup: { inline_keyboard: [] },
       });
       break;
@@ -963,6 +1023,7 @@ export const handleCommandCallback = async (
   ctx: CommandContext
 ): Promise<void> => {
   if (
+    action.kind === "status" ||
     action.kind === "subs" ||
     action.kind === "rmsub" ||
     action.kind === "rmsub_yes" ||
@@ -973,13 +1034,12 @@ export const handleCommandCallback = async (
   }
 
   switch (action.kind) {
-    case "status": {
-      await answerQuietly(ctx.telegram, callbackQuery.id, "Status refreshed");
-      await editCallbackView(ctx, callbackQuery, buildStatusView(ctx));
-      return;
-    }
     case "pending": {
-      await answerQuietly(ctx.telegram, callbackQuery.id, "Pending refreshed");
+      await answerQuietly(
+        ctx.telegram,
+        callbackQuery.id,
+        TG_TOASTS.pendingRefreshed
+      );
       await editCallbackView(ctx, callbackQuery, buildPendingView(ctx));
       return;
     }
@@ -991,7 +1051,7 @@ export const handleCommandCallback = async (
         await answerQuietly(
           ctx.telegram,
           callbackQuery.id,
-          "Prompt already closed"
+          TG_TOASTS.promptAlreadyClosed
         );
       } else {
         ctx.events.emit("prompt.updated", cancelled);
@@ -999,7 +1059,7 @@ export const handleCommandCallback = async (
         await answerQuietly(
           ctx.telegram,
           callbackQuery.id,
-          `Cancelled ${cancelled.shortId}`
+          TG_TOASTS.cancelledPrompt(cancelled.shortId)
         );
       }
       await editCallbackView(ctx, callbackQuery, buildPendingView(ctx));
@@ -1010,7 +1070,7 @@ export const handleCommandCallback = async (
       await answerQuietly(
         ctx.telegram,
         callbackQuery.id,
-        `Cancelled ${String(count)} prompt(s)`
+        TG_TOASTS.cancelledMultiplePrompts(count)
       );
       await editCallbackView(ctx, callbackQuery, buildPendingView(ctx));
       return;
@@ -1025,7 +1085,7 @@ export const handleCommandCallback = async (
               inline_keyboard: [
                 [
                   {
-                    text: "🔔 Unmute Now",
+                    text: TG_BUTTONS.unmuteNow,
                     callback_data: encodeCommandCallback({ kind: "unmute" }),
                   },
                 ],
@@ -1037,9 +1097,9 @@ export const handleCommandCallback = async (
     }
     case "unmute": {
       ctx.repos.setReceiverMutedUntil(ctx.chatId, null);
-      await answerQuietly(ctx.telegram, callbackQuery.id, "Alerts unmuted");
+      await answerQuietly(ctx.telegram, callbackQuery.id, TG_TOASTS.unmuted);
       await editCallbackView(ctx, callbackQuery, {
-        html: "Alerts unmuted.",
+        html: TG_MESSAGES.unmutedHtml,
         replyMarkup: { inline_keyboard: [] },
       });
       return;
@@ -1048,7 +1108,7 @@ export const handleCommandCallback = async (
       await answerQuietly(
         ctx.telegram,
         callbackQuery.id,
-        `Showing last ${String(action.count)}`
+        TG_TOASTS.showingHistory(action.count)
       );
       await editCallbackView(
         ctx,
@@ -1058,23 +1118,27 @@ export const handleCommandCallback = async (
       return;
     }
     case "leave_cancel": {
-      await answerQuietly(ctx.telegram, callbackQuery.id, "Cancelled");
+      await answerQuietly(ctx.telegram, callbackQuery.id, TG_TOASTS.cancelled);
       await editCallbackView(ctx, callbackQuery, {
-        html: "Stayed registered.",
+        html: TG_MESSAGES.leaveCancelledHtml,
         replyMarkup: { inline_keyboard: [] },
       });
       return;
     }
     case "leave_yes": {
       await performReceiverLeave(ctx);
-      await answerQuietly(ctx.telegram, callbackQuery.id, "Unregistered");
+      await answerQuietly(
+        ctx.telegram,
+        callbackQuery.id,
+        TG_TOASTS.unregistered
+      );
       await editCallbackView(ctx, callbackQuery, {
-        html: "You have been unregistered.",
+        html: TG_MESSAGES.leaveDoneCallbackEditHtml,
         replyMarkup: { inline_keyboard: [] },
       });
       await ctx.telegram.sendMessage({
         chatId: ctx.chatId,
-        text: "Send /start to register again.",
+        text: TG_MESSAGES.leaveDoneCallbackFollowUpHtml,
         parseMode: "HTML",
         replyMarkup: { remove_keyboard: true },
       });
@@ -1103,7 +1167,7 @@ export const handleOwnerCommand = async (
   switch (cmd) {
     case "ping":
     case "status": {
-      await sendView(ctx, buildStatusView(ctx));
+      await handleStatusCommand(ctx);
       return true;
     }
     case "pending": {
@@ -1136,11 +1200,7 @@ export const handleOwnerCommand = async (
     }
     case "subscribers":
     case "receivers": {
-      if (!ctx.isAdmin) {
-        await sendAdminOnlyMessage(ctx);
-        return true;
-      }
-      await sendView(ctx, buildSubscribersView(ctx));
+      await handleSubscribersCommand(ctx);
       return true;
     }
     case "remove": {
@@ -1155,7 +1215,7 @@ export const handleOwnerCommand = async (
     case "start": {
       await ctx.telegram.sendMessage({
         chatId: ctx.chatId,
-        text: `You are already registered!\n\n${buildHelpHtml()}`,
+        text: TG_MESSAGES.alreadyRegisteredHtml(),
         isPreformattedHtml: true,
         parseMode: "HTML",
         replyMarkup: buildMainReplyKeyboard(ctx.isAdmin),
@@ -1176,7 +1236,7 @@ export const handleOwnerCommand = async (
     default: {
       await ctx.telegram.sendMessage({
         chatId: ctx.chatId,
-        text: `Unknown command <code>/${escapeHtml(cmd)}</code>. Send /help for available commands.`,
+        text: TG_MESSAGES.unknownCommandHtml(escapeHtml(cmd)),
         isPreformattedHtml: true,
         parseMode: "HTML",
       });

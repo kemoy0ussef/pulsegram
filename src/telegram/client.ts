@@ -11,6 +11,7 @@ import {
 } from "../core/format.js";
 import { redactSecrets } from "../core/logger.js";
 import type { OversizeMode } from "../core/types.js";
+import { OVERSIZE_DOCUMENT_CAPTION } from "../hub/messages.js";
 import { TelegramApiError } from "./errors.js";
 import { withTelegramRetry } from "./retry.js";
 import type {
@@ -308,7 +309,7 @@ export class TelegramClient {
           filename,
           mimeType: "text/plain; charset=utf-8",
         },
-        caption: "Message exceeded 4,096 characters; attached as document.",
+        caption: OVERSIZE_DOCUMENT_CAPTION,
         parseMode: null,
         disableNotification: params.disableNotification,
         replyToMessageId: params.replyToMessageId,

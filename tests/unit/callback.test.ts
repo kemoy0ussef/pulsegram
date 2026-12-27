@@ -106,23 +106,23 @@ describe("callback_data codec", () => {
     expect(regular.is_persistent).toBe(true);
     expect(regular.resize_keyboard).toBe(true);
     expect(regular.input_field_placeholder).toBe(
-      "Choose a command or reply..."
+      "اختار أمر من تحت أو ابعت ردك..."
     );
     expect(regular.keyboard).toEqual([
-      [{ text: "📊 Status" }, { text: "📋 Pending" }],
-      [{ text: "🔕 Mute" }, { text: "🔔 Unmute" }],
-      [{ text: "🕘 History" }, { text: "🚪 Leave" }],
+      [{ text: "🔕 كتم" }, { text: "🔔 إلغاء الكتم" }],
+      [{ text: "🚪 خروج" }],
     ]);
 
     const admin = buildMainReplyKeyboard(true);
     expect(admin.is_persistent).toBe(true);
     expect(admin.resize_keyboard).toBe(true);
-    expect(admin.input_field_placeholder).toBe("Choose a command or reply...");
+    expect(admin.input_field_placeholder).toBe(
+      "اختار أمر من تحت أو ابعت ردك..."
+    );
     expect(admin.keyboard).toEqual([
-      [{ text: "📊 Status" }, { text: "📋 Pending" }],
-      [{ text: "🔕 Mute" }, { text: "🔔 Unmute" }],
-      [{ text: "🕘 History" }, { text: "🚪 Leave" }],
-      [{ text: "👥 Subscribers" }, { text: "🔑 Password" }],
+      [{ text: "🔕 كتم" }, { text: "🔔 إلغاء الكتم" }],
+      [{ text: "📊 الحالة" }, { text: "👥 المشتركين" }],
+      [{ text: "🔑 الباسورد" }, { text: "🚪 خروج" }],
     ]);
   });
 });

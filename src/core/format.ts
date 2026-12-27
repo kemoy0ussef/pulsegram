@@ -15,12 +15,17 @@ const SEVERITY_BADGE: Readonly<Record<AlertLevel, string>> = {
 };
 
 const SEVERITY_LABEL: Readonly<Record<AlertLevel, string>> = {
-  info: "INFO",
-  success: "SUCCESS",
-  warn: "WARN",
-  error: "ERROR",
-  critical: "CRITICAL",
+  info: "معلومة",
+  success: "تمام",
+  warn: "تحذير",
+  error: "خطأ",
+  critical: "طوارئ",
 };
+
+const formatSuppressedCountText = (count: number): string =>
+  count === 1
+    ? "(+1 إشعار مكرر تم تجاهله مؤقتاً)"
+    : `(+${String(count)} إشعارات مكررة تم تجاهلها مؤقتاً)`;
 
 /**
  * Escapes text for Telegram's HTML parse_mode.
@@ -190,19 +195,23 @@ const buildHeaderChunks = (
   }
 
   if (trimmedSource.length > 0) {
-    const sourceLine = `<i>Source: ${escapeHtml(trimmedSource)}</i>`;
+    const sourcePrefix = "<i>المصدر: ";
+    const sourceSuffix = "</i>";
+    const sourceLine = `${sourcePrefix}${escapeHtml(trimmedSource)}${sourceSuffix}`;
     if (sourceLine.length <= maxLength) {
       lines.push(sourceLine);
     } else {
       const sourceParts = chunkTextForTelegram(
         trimmedSource,
-        Math.max(16, maxLength - 15),
+        Math.max(16, maxLength - sourcePrefix.length - sourceSuffix.length),
         escapeHtml
       );
       for (let i = 0; i < sourceParts.length; i += 1) {
         const part = sourceParts[i];
         if (part !== undefined) {
-          lines.push(i === 0 ? `<i>Source: ${part}</i>` : `<i>${part}</i>`);
+          lines.push(
+            i === 0 ? `${sourcePrefix}${part}${sourceSuffix}` : `<i>${part}</i>`
+          );
         }
       }
     }
@@ -284,10 +293,7 @@ const buildFooterChunks = (
   }
 
   if (input.suppressedCount !== undefined && input.suppressedCount > 0) {
-    const plural = input.suppressedCount === 1 ? "alert" : "alerts";
-    lines.push(
-      `<i>(+${String(input.suppressedCount)} duplicate ${plural} suppressed during cooldown)</i>`
-    );
+    lines.push(`<i>${formatSuppressedCountText(input.suppressedCount)}</i>`);
   }
 
   return groupHtmlLines(lines, "\n", maxLength);
@@ -396,7 +402,7 @@ export const formatAlertPlainText = (input: AlertFormatInput): string => {
   }
 
   if (trimmedSource.length > 0) {
-    headerLines.push(`Source: ${trimmedSource}`);
+    headerLines.push(`المصدر: ${trimmedSource}`);
   }
 
   const footerLines: string[] = [];
@@ -406,10 +412,7 @@ export const formatAlertPlainText = (input: AlertFormatInput): string => {
     }
   }
   if (input.suppressedCount !== undefined && input.suppressedCount > 0) {
-    const plural = input.suppressedCount === 1 ? "alert" : "alerts";
-    footerLines.push(
-      `(+${String(input.suppressedCount)} duplicate ${plural} suppressed during cooldown)`
-    );
+    footerLines.push(formatSuppressedCountText(input.suppressedCount));
   }
 
   return [

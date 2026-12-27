@@ -52,6 +52,11 @@ import {
   verifyBearerToken,
 } from "./http-helpers.js";
 import { removeDaemonPid, writeDaemonPid } from "./lifecycle.js";
+import {
+  OVERSIZE_DOCUMENT_CAPTION,
+  TG_MESSAGES,
+  TG_PROMPT_FOOTERS,
+} from "./messages.js";
 import { createTelegramPoller } from "./poller.js";
 import type { TelegramPoller } from "./poller.js";
 import {
@@ -520,7 +525,7 @@ const deliverTextMessage = async (
           filename: body.oversizeFilename ?? "message.txt",
           mimeType: "text/plain; charset=utf-8",
         },
-        caption: "Message exceeded 4,096 characters; attached as document.",
+        caption: OVERSIZE_DOCUMENT_CAPTION,
         parseMode: null,
         disableNotification: body.silent,
         replyToMessageId: body.replyToMessageId,
@@ -839,7 +844,7 @@ const sendFileToSingleReceiver = async (
     rt,
     chatId,
     {
-      text: fileParams.caption ?? "[media]",
+      text: fileParams.caption ?? TG_MESSAGES.historyMediaPlaceholder,
       source: fileParams.source,
       buttons: fileParams.buttons,
       ttlMs: fileParams.ttlMs,
@@ -1332,7 +1337,7 @@ const routePromptById = async (
     rt.events.emit("prompt.updated", cancelled);
     await rt.router.markPromptClosedOnTelegram(
       cancelled,
-      "🚫 <b>Cancelled</b>"
+      TG_PROMPT_FOOTERS.cancelledWithIcon
     );
     sendJson(res, 200, { cancelled: true, prompt: cancelled });
     return true;
@@ -1415,7 +1420,7 @@ const routePromptsResource = async (
         rt.events.emit("prompt.updated", prompt);
         await rt.router.markPromptClosedOnTelegram(
           prompt,
-          "🚫 <b>Cancelled</b>"
+          TG_PROMPT_FOOTERS.cancelledWithIcon
         );
       })
     );
@@ -1458,7 +1463,10 @@ const routeReceiversResource = async (
     await Promise.all(
       removal.cancelledPrompts.map(async (prompt) => {
         rt.events.emit("prompt.updated", prompt);
-        await rt.router.markPromptClosedOnTelegram(prompt, "<b>Cancelled</b>");
+        await rt.router.markPromptClosedOnTelegram(
+          prompt,
+          TG_PROMPT_FOOTERS.cancelled
+        );
       })
     );
     if (removal.removed) {
@@ -1641,7 +1649,10 @@ export const startHubDaemon = async (
     logger,
     intervalMs: options.sweeperIntervalMs ?? 1000,
     onExpiredTelegramCleanup: async (prompt) => {
-      await router.markPromptClosedOnTelegram(prompt, "⏱️ <b>Expired</b>");
+      await router.markPromptClosedOnTelegram(
+        prompt,
+        TG_PROMPT_FOOTERS.expiredWithIcon
+      );
     },
   });
 

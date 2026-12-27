@@ -378,7 +378,7 @@ describe("Hub Daemon integration", () => {
     const lateAnswer = mockServer.calls.findLast(
       (c) => c.method === "answerCallbackQuery"
     );
-    expect(lateAnswer?.body?.text).toContain("already closed");
+    expect(lateAnswer?.body?.text).toContain("اتقفل خلاص");
   });
 
   it("handles swipe-reply, unambiguous unreplied text, and ambiguous multi-prompt warning", async () => {
@@ -414,7 +414,7 @@ describe("Hub Daemon integration", () => {
         (c) =>
           c.method === "sendMessage" &&
           typeof c.body?.text === "string" &&
-          c.body.text.includes("2 prompts are waiting")
+          c.body.text.includes("في 2 طلبات مستنيين ردك")
       )
     );
     expect(daemon.repos.getPromptById(p1.promptId)?.status).toBe("pending");
@@ -500,7 +500,7 @@ describe("Hub Daemon integration", () => {
         (c) =>
           c.method === "editMessageText" &&
           typeof c.body?.text === "string" &&
-          c.body.text.includes("Expired")
+          c.body.text.includes("انتهى الوقت")
       )
     );
   });
@@ -555,7 +555,9 @@ describe("Hub Daemon integration", () => {
   });
 
   it("handles slash commands (/ping, /mute, /unmute, /pending, /cancel, /history, /help) and dedupe", async () => {
-    const { daemon } = await startTestDaemon();
+    const { daemon } = await startTestDaemon(undefined, {
+      adminUserId: OWNER_ID,
+    });
 
     const sendCmd = async (updateId: number, text: string) => {
       mockServer.pushUpdate({
@@ -653,7 +655,7 @@ describe("Hub Daemon integration", () => {
         (c) =>
           c.method === "sendMessage" &&
           typeof c.body?.text === "string" &&
-          c.body.text.includes("Recent History")
+          c.body.text.includes("آخر الرسايل")
       )
     );
   });
@@ -914,8 +916,8 @@ describe("Hub Daemon integration", () => {
       (c) => c.method === "sendDocument"
     );
     const docRaw = docCall?.rawBody.toString("utf-8") ?? "";
-    expect(docRaw).toContain("[ERROR] Crash Dump");
-    expect(docRaw).toContain("Source: worker-1");
+    expect(docRaw).toContain("[خطأ] Crash Dump");
+    expect(docRaw).toContain("المصدر: worker-1");
     expect(docRaw).toContain("E_BOOM");
 
     // 3. PATCH updates prompt text and DELETE removes row from SQLite
@@ -1307,7 +1309,9 @@ describe("Hub Daemon integration", () => {
   });
 
   it("sets /start-only Telegram command menu, shows persistent reply keyboard, and handles inline sub-menus safely", async () => {
-    const { daemon } = await startTestDaemon();
+    const { daemon } = await startTestDaemon(undefined, {
+      adminUserId: OWNER_ID,
+    });
 
     await waitForCondition(
       () =>
@@ -1375,14 +1379,14 @@ describe("Hub Daemon integration", () => {
       })
     );
 
-    // Create a pending unreplied prompt, then tap "📊 Status" -> must NOT answer the prompt
+    // Create a pending unreplied prompt, then tap both "📊 الحالة" and legacy "📊 Status" -> must NOT answer the prompt
     const openPrompt = await postAndRead(
       daemon,
       "/v1/prompts",
       { to: OWNER_ID, text: "Reply with your decision" },
       CreatePromptResponseSchema
     );
-    await pushMessage(9002, "📊 Status");
+    await pushMessage(9002, "📊 الحالة");
     expect(daemon.repos.getPromptById(openPrompt.promptId)?.status).toBe(
       "pending"
     );
@@ -1391,67 +1395,87 @@ describe("Hub Daemon integration", () => {
         (c) =>
           c.method === "sendMessage" &&
           typeof c.body?.text === "string" &&
-          c.body.text.includes("Pong!")
+          c.body.text.includes("البوت شغال!")
       )
     );
 
-    // Tapping "🔕 Mute" opens duration picker; pgcmd:mute:30m sets mute; pgcmd:unmute clears it
-    await pushMessage(9003, "🔕 Mute");
+    const statusCallsBeforeLegacy = mockServer.calls.filter(
+      (c) =>
+        c.method === "sendMessage" &&
+        typeof c.body?.text === "string" &&
+        c.body.text.includes("البوت شغال!")
+    ).length;
+    await pushMessage(9012, "📊 Status");
+    expect(daemon.repos.getPromptById(openPrompt.promptId)?.status).toBe(
+      "pending"
+    );
+    await waitForCondition(
+      () =>
+        mockServer.calls.filter(
+          (c) =>
+            c.method === "sendMessage" &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("البوت شغال!")
+        ).length > statusCallsBeforeLegacy
+    );
+
+    // Tapping "🔕 كتم" opens duration picker; pgcmd:mute:30m sets mute; pgcmd:unmute clears it
+    await pushMessage(9013, "🔕 كتم");
     await waitForCondition(() =>
       mockServer.calls.some(
         (c) =>
           c.method === "sendMessage" &&
           typeof c.body?.text === "string" &&
-          c.body.text.includes("Choose how long to mute")
+          c.body.text.includes("اختار عايز تكتم الإشعارات العادية")
       )
     );
-    await pushCallback(9004, "pgcmd:mute:30m");
+    await pushCallback(9014, "pgcmd:mute:30m");
     expect(daemon.repos.getReceiverMutedUntil(OWNER_ID)).not.toBeNull();
-    await pushCallback(9005, "pgcmd:unmute");
+    await pushCallback(9015, "pgcmd:unmute");
     expect(daemon.repos.getReceiverMutedUntil(OWNER_ID)).toBeNull();
 
     // Unregistered user tapping pgcmd:status is dropped
     const callsBeforeUnauth = mockServer.calls.filter(
       (c) => c.method === "answerCallbackQuery"
     ).length;
-    await pushCallback(9006, "pgcmd:status", 777_777);
+    await pushCallback(9016, "pgcmd:status", 777_777);
     expect(
       mockServer.calls.filter((c) => c.method === "answerCallbackQuery").length
     ).toBe(callsBeforeUnauth);
 
     // Cancel prompt via pgcmd:cancel:<shortId>
-    await pushCallback(9007, `pgcmd:cancel:${openPrompt.shortId}`);
+    await pushCallback(9017, `pgcmd:cancel:${openPrompt.shortId}`);
     expect(daemon.repos.getPromptById(openPrompt.promptId)?.status).toBe(
       "cancelled"
     );
 
     // History callback works
-    await pushCallback(9008, "pgcmd:history:10");
+    await pushCallback(9018, "pgcmd:history:10");
     await waitForCondition(() =>
       mockServer.calls.some(
         (c) =>
           c.method === "editMessageText" &&
           typeof c.body?.text === "string" &&
-          (c.body.text.includes("No message history yet.") ||
-            c.body.text.includes("Recent History"))
+          (c.body.text.includes("مفيش رسايل في السجل لسه.") ||
+            c.body.text.includes("آخر الرسايل"))
       )
     );
 
-    // Tapping "🚪 Leave" shows confirmation; leave_cancel keeps receiver registered
-    await pushMessage(9009, "🚪 Leave");
+    // Tapping "🚪 خروج" shows confirmation; leave_cancel keeps receiver registered
+    await pushMessage(9019, "🚪 خروج");
     await waitForCondition(() =>
       mockServer.calls.some(
         (c) =>
           c.method === "sendMessage" &&
           typeof c.body?.text === "string" &&
-          c.body.text.includes("Leave Pulsegram?")
+          c.body.text.includes("عايز تخرج من البوت؟")
       )
     );
-    await pushCallback(9010, "pgcmd:leave_cancel");
+    await pushCallback(9020, "pgcmd:leave_cancel");
     expect(daemon.repos.isReceiverRegistered(OWNER_ID)).toBe(true);
 
     // leave_yes removes receiver and removes reply keyboard
-    await pushCallback(9011, "pgcmd:leave_yes");
+    await pushCallback(9021, "pgcmd:leave_yes");
     expect(daemon.repos.isReceiverRegistered(OWNER_ID)).toBe(false);
     await waitForCondition(() =>
       mockServer.calls.some((c) => {
@@ -1598,7 +1622,7 @@ describe("Hub Daemon integration", () => {
       );
     };
 
-    // 1. Admin gets admin reply keyboard; regular subscriber does not
+    // 1. Admin gets admin reply keyboard; regular subscriber gets only Mute, Unmute, and Leave
     await pushMsg(9601, OWNER_ID, "/menu");
     await waitForCondition(
       () =>
@@ -1607,11 +1631,19 @@ describe("Hub Daemon integration", () => {
             return false;
           }
           const markup = c.body?.reply_markup;
+          if (!isPlainRecord(markup) || !Array.isArray(markup.keyboard)) {
+            return false;
+          }
+          const serialized = JSON.stringify(markup.keyboard);
           return (
-            isPlainRecord(markup) &&
-            Array.isArray(markup.keyboard) &&
-            JSON.stringify(markup.keyboard).includes("👥 Subscribers") &&
-            JSON.stringify(markup.keyboard).includes("🔑 Password")
+            serialized.includes("🔕 كتم") &&
+            serialized.includes("🔔 إلغاء الكتم") &&
+            serialized.includes("📊 الحالة") &&
+            serialized.includes("👥 المشتركين") &&
+            serialized.includes("🔑 الباسورد") &&
+            serialized.includes("🚪 خروج") &&
+            !serialized.includes("Pending") &&
+            !serialized.includes("History")
           );
         }),
       3000,
@@ -1626,17 +1658,26 @@ describe("Hub Daemon integration", () => {
             return false;
           }
           const markup = c.body?.reply_markup;
+          if (!isPlainRecord(markup) || !Array.isArray(markup.keyboard)) {
+            return false;
+          }
+          const serialized = JSON.stringify(markup.keyboard);
           return (
-            isPlainRecord(markup) &&
-            Array.isArray(markup.keyboard) &&
-            !JSON.stringify(markup.keyboard).includes("👥 Subscribers")
+            serialized.includes("🔕 كتم") &&
+            serialized.includes("🔔 إلغاء الكتم") &&
+            serialized.includes("🚪 خروج") &&
+            !serialized.includes("📊 الحالة") &&
+            !serialized.includes("👥 المشتركين") &&
+            !serialized.includes("🔑 الباسورد") &&
+            !serialized.includes("Pending") &&
+            !serialized.includes("History")
           );
         }),
       3000,
       "step 1b non-admin keyboard"
     );
 
-    // 2. Non-admin is blocked from admin commands and admin callbacks
+    // 2. Non-admin is blocked from admin commands, Status (button/slash/callback), and admin callbacks
     await pushMsg(9603, SECOND_ID, "/subscribers", "alice");
     await waitForCondition(
       () =>
@@ -1645,13 +1686,50 @@ describe("Hub Daemon integration", () => {
             c.method === "sendMessage" &&
             c.body?.chat_id === SECOND_ID &&
             typeof c.body?.text === "string" &&
-            c.body.text.includes("restricted to the bot admin")
+            c.body.text.includes("الأمر ده للأدمن بس.")
         ),
       3000,
       "step 2 non-admin blocked"
     );
+    await pushMsg(9604, SECOND_ID, "📊 الحالة", "alice");
+    await pushMsg(9605, SECOND_ID, "/status", "alice");
+    await pushMsg(9606, SECOND_ID, "/ping", "alice");
+    await waitForCondition(
+      () =>
+        mockServer.calls.filter(
+          (c) =>
+            c.method === "sendMessage" &&
+            c.body?.chat_id === SECOND_ID &&
+            typeof c.body?.text === "string" &&
+            c.body.text.includes("الأمر ده للأدمن بس.")
+        ).length >= 4,
+      3000,
+      "step 2b non-admin blocked from status button, /status, and /ping"
+    );
+    await pushCb(9607, SECOND_ID, "pgcmd:status", "alice");
+    await waitForCondition(
+      () =>
+        mockServer.calls.some(
+          (c) =>
+            c.method === "answerCallbackQuery" &&
+            c.body?.callback_query_id === "cb_9607" &&
+            c.body?.text === "للأدمن بس."
+        ),
+      3000,
+      "step 2c non-admin blocked from pgcmd:status callback"
+    );
+    expect(
+      mockServer.calls.some(
+        (c) =>
+          (c.method === "sendMessage" || c.method === "editMessageText") &&
+          c.body?.chat_id === SECOND_ID &&
+          typeof c.body?.text === "string" &&
+          c.body.text.includes("البوت شغال!")
+      )
+    ).toBe(false);
+
     await pushCb(
-      9604,
+      9608,
       SECOND_ID,
       `pgcmd:rmsub_yes:${String(OWNER_ID)}`,
       "alice"
@@ -1659,7 +1737,7 @@ describe("Hub Daemon integration", () => {
     expect(daemon.repos.isReceiverRegistered(OWNER_ID)).toBe(true);
 
     // 3. Admin lists subscribers via menu button
-    await pushMsg(9605, OWNER_ID, "👥 Subscribers");
+    await pushMsg(9609, OWNER_ID, "👥 المشتركين");
     await waitForCondition(
       () =>
         mockServer.calls.some(
@@ -1667,7 +1745,7 @@ describe("Hub Daemon integration", () => {
             c.method === "sendMessage" &&
             c.body?.chat_id === OWNER_ID &&
             typeof c.body?.text === "string" &&
-            c.body.text.includes("Subscribers (2)") &&
+            c.body.text.includes("المشتركين (2)") &&
             c.body.text.includes("@alice")
         ),
       3000,
@@ -1675,19 +1753,19 @@ describe("Hub Daemon integration", () => {
     );
 
     // 4. Admin removes subscriber via inline confirm (not ban)
-    await pushCb(9606, OWNER_ID, `pgcmd:rmsub:${String(SECOND_ID)}`);
+    await pushCb(9610, OWNER_ID, `pgcmd:rmsub:${String(SECOND_ID)}`);
     await waitForCondition(
       () =>
         mockServer.calls.some(
           (c) =>
             c.method === "editMessageText" &&
             typeof c.body?.text === "string" &&
-            c.body.text.includes("Remove subscriber?")
+            c.body.text.includes("تمسح المشترك ده؟")
         ),
       3000,
       "step 4a confirm remove"
     );
-    await pushCb(9607, OWNER_ID, `pgcmd:rmsub_yes:${String(SECOND_ID)}`);
+    await pushCb(9611, OWNER_ID, `pgcmd:rmsub_yes:${String(SECOND_ID)}`);
     await waitForCondition(
       () => !daemon.repos.isReceiverRegistered(SECOND_ID),
       3000,
@@ -1695,7 +1773,7 @@ describe("Hub Daemon integration", () => {
     );
 
     // 5. Removed subscriber is NOT banned and can re-register with current password
-    await pushMsg(9608, SECOND_ID, `/start ${REG_PASSWORD}`, "alice");
+    await pushMsg(9612, SECOND_ID, `/start ${REG_PASSWORD}`, "alice");
     await waitForCondition(
       () => daemon.repos.isReceiverRegistered(SECOND_ID),
       3000,
@@ -1703,7 +1781,7 @@ describe("Hub Daemon integration", () => {
     );
 
     // 6. Admin changes password interactively via button; message is deleted and not stored
-    await pushMsg(9609, OWNER_ID, "🔑 Password");
+    await pushMsg(9613, OWNER_ID, "🔑 الباسورد");
     await waitForCondition(
       () =>
         mockServer.calls.some(
@@ -1711,20 +1789,20 @@ describe("Hub Daemon integration", () => {
             c.method === "sendMessage" &&
             c.body?.chat_id === OWNER_ID &&
             typeof c.body?.text === "string" &&
-            c.body.text.includes("Change Registration Password")
+            c.body.text.includes("تغيير باسورد التسجيل")
         ),
       3000,
       "step 6a password prompt"
     );
     const newPass = "brand-new-secret-999";
-    await pushMsg(9610, OWNER_ID, newPass);
+    await pushMsg(9614, OWNER_ID, newPass);
     await waitForCondition(
       () =>
         mockServer.calls.some(
           (c) =>
             c.method === "deleteMessage" &&
             c.body?.chat_id === OWNER_ID &&
-            c.body?.message_id === 9610
+            c.body?.message_id === 9614
         ),
       3000,
       "step 6b password deleted"
@@ -1740,7 +1818,7 @@ describe("Hub Daemon integration", () => {
 
     // 7. Old password fails for new user; new password succeeds immediately
     const thirdId = 42_099;
-    await pushMsg(9611, thirdId, `/start ${REG_PASSWORD}`, "bob");
+    await pushMsg(9615, thirdId, `/start ${REG_PASSWORD}`, "bob");
     await waitForCondition(
       () =>
         mockServer.calls.some(
@@ -1748,14 +1826,14 @@ describe("Hub Daemon integration", () => {
             c.method === "sendMessage" &&
             c.body?.chat_id === thirdId &&
             typeof c.body?.text === "string" &&
-            c.body.text.includes("Invalid password")
+            c.body.text.includes("الباسورد غلط")
         ),
       3000,
       "step 7a old password rejected"
     );
     expect(daemon.repos.isReceiverRegistered(thirdId)).toBe(false);
 
-    await pushMsg(9612, thirdId, `/start ${newPass}`, "bob");
+    await pushMsg(9616, thirdId, `/start ${newPass}`, "bob");
     await waitForCondition(
       () => daemon.repos.isReceiverRegistered(thirdId),
       3000,
@@ -1763,7 +1841,7 @@ describe("Hub Daemon integration", () => {
     );
 
     // 8. Admin can also remove subscriber via /remove @username
-    await pushMsg(9613, OWNER_ID, "/remove @bob");
+    await pushMsg(9617, OWNER_ID, "/remove @bob");
     await waitForCondition(
       () => !daemon.repos.isReceiverRegistered(thirdId),
       3000,
@@ -1817,7 +1895,7 @@ describe("Hub Daemon integration", () => {
           (c) =>
             c.method === "sendMessage" &&
             typeof c.body?.text === "string" &&
-            c.body.text.includes("Change Registration Password")
+            c.body.text.includes("تغيير باسورد التسجيل")
         ),
       3000,
       "password prompt 1"
@@ -1829,7 +1907,7 @@ describe("Hub Daemon integration", () => {
           (c) =>
             c.method === "editMessageText" &&
             typeof c.body?.text === "string" &&
-            c.body.text.includes("Password change cancelled.")
+            c.body.text.includes("تم إلغاء تغيير الباسورد.")
         ),
       3000,
       "password change cancelled"
@@ -1843,7 +1921,7 @@ describe("Hub Daemon integration", () => {
           (c) =>
             c.method === "sendMessage" &&
             typeof c.body?.text === "string" &&
-            c.body.text.includes("Change Registration Password")
+            c.body.text.includes("تغيير باسورد التسجيل")
         ).length >= 2,
       3000,
       "password prompt 2"
@@ -1865,7 +1943,7 @@ describe("Hub Daemon integration", () => {
         (c) =>
           c.method === "sendMessage" &&
           typeof c.body?.text === "string" &&
-          c.body.text.includes("Unknown command")
+          c.body.text.includes("مش معروف")
       )
     ).toBe(false);
 
@@ -1893,7 +1971,7 @@ describe("Hub Daemon integration", () => {
           (c) =>
             c.method === "sendMessage" &&
             typeof c.body?.text === "string" &&
-            c.body.text.includes("Change Registration Password")
+            c.body.text.includes("تغيير باسورد التسجيل")
         ).length >= 3,
       3000,
       "password prompt 3"
@@ -1965,7 +2043,7 @@ describe("Hub Daemon integration", () => {
           (c) =>
             c.method === "sendMessage" &&
             typeof c.body?.text === "string" &&
-            c.body.text.includes("Registration password updated")
+            c.body.text.includes("تم تغيير باسورد التسجيل بنجاح")
         ),
       3000,
       "in-bot password updated"
@@ -2025,7 +2103,7 @@ describe("Hub Daemon integration", () => {
             c.method === "sendMessage" &&
             c.body?.chat_id === userB &&
             typeof c.body?.text === "string" &&
-            c.body.text.includes("Invalid password")
+            c.body.text.includes("الباسورد غلط")
         ),
       3000,
       "old in-bot password rejected after env password changed"
@@ -2103,7 +2181,7 @@ describe("Hub Daemon integration", () => {
       const beforeCount = getSendLikeCalls().filter(
         (c) =>
           typeof c.body?.text === "string" &&
-          c.body.text.includes("Change Registration Password")
+          c.body.text.includes("تغيير باسورد التسجيل")
       ).length;
       pushMsg(updateId, OWNER_ID, text);
       await waitForCondition(
@@ -2111,7 +2189,7 @@ describe("Hub Daemon integration", () => {
           getSendLikeCalls().filter(
             (c) =>
               typeof c.body?.text === "string" &&
-              c.body.text.includes("Change Registration Password")
+              c.body.text.includes("تغيير باسورد التسجيل")
           ).length > beforeCount,
         3000,
         `password prompt ${String(updateId)}`
@@ -2122,7 +2200,7 @@ describe("Hub Daemon integration", () => {
         const call = sendCalls[i];
         if (
           typeof call?.body?.text === "string" &&
-          call.body.text.includes("Change Registration Password")
+          call.body.text.includes("تغيير باسورد التسجيل")
         ) {
           seen += 1;
           if (seen === beforeCount + 1) {
@@ -2143,7 +2221,7 @@ describe("Hub Daemon integration", () => {
             c.method === "editMessageText" &&
             c.body?.message_id === prompt1Id &&
             typeof c.body?.text === "string" &&
-            c.body.text.includes("Password change cancelled.")
+            c.body.text.includes("تم إلغاء تغيير الباسورد.")
         ),
       3000,
       "active pwd_cancel edit"
@@ -2154,14 +2232,14 @@ describe("Hub Daemon integration", () => {
         c.method === "answerCallbackQuery" &&
         c.body?.callback_query_id === "cb_9902"
     );
-    expect(activeCancelAnswer?.body?.text).toBe("Cancelled");
+    expect(activeCancelAnswer?.body?.text).toBe("تم الإلغاء");
 
     const activeCancelEdit = mockServer.calls.find(
       (c) =>
         c.method === "editMessageText" &&
         c.body?.message_id === prompt1Id &&
         typeof c.body?.text === "string" &&
-        c.body.text.includes("Password change cancelled.")
+        c.body.text.includes("تم إلغاء تغيير الباسورد.")
     );
     expect(activeCancelEdit?.body?.reply_markup).toEqual({
       inline_keyboard: [],
@@ -2201,7 +2279,7 @@ describe("Hub Daemon integration", () => {
         c.method === "answerCallbackQuery" &&
         c.body?.callback_query_id === "cb_9905"
     );
-    expect(supersededAnswer?.body?.text).toBe("This prompt is already closed.");
+    expect(supersededAnswer?.body?.text).toBe("الطلب ده اتقفل خلاص.");
 
     // Complete password change against active prompt3Id
     const rotatedPass = "fresh-secret-2026";
@@ -2213,7 +2291,7 @@ describe("Hub Daemon integration", () => {
             c.method === "editMessageText" &&
             c.body?.message_id === prompt3Id &&
             typeof c.body?.text === "string" &&
-            c.body.text.includes("Password updated.")
+            c.body.text.includes("تم تحديث الباسورد.")
         ),
       3000,
       "completed password prompt edit"
@@ -2231,13 +2309,13 @@ describe("Hub Daemon integration", () => {
         c.method === "editMessageText" &&
         c.body?.message_id === prompt3Id &&
         typeof c.body?.text === "string" &&
-        c.body.text.includes("Password updated.")
+        c.body.text.includes("تم تحديث الباسورد.")
     );
     expect(completedEdit?.body?.reply_markup).toEqual({
       inline_keyboard: [],
     });
 
-    // Stale pwd_cancel on completed prompt3Id must NOT overwrite text to "Password change cancelled."
+    // Stale pwd_cancel on completed prompt3Id must NOT overwrite text to "تم إلغاء تغيير الباسورد."
     const editsBeforeStaleCancel = mockServer.calls.filter(
       (c) => c.method === "editMessageText" && c.body?.message_id === prompt3Id
     ).length;
@@ -2257,9 +2335,7 @@ describe("Hub Daemon integration", () => {
         c.method === "answerCallbackQuery" &&
         c.body?.callback_query_id === "cb_9907"
     );
-    expect(staleAfterSaveAnswer?.body?.text).toBe(
-      "This prompt is already closed."
-    );
+    expect(staleAfterSaveAnswer?.body?.text).toBe("الطلب ده اتقفل خلاص.");
     expect(
       mockServer.calls.filter(
         (c) =>
@@ -2286,7 +2362,7 @@ describe("Hub Daemon integration", () => {
             c.method === "editMessageText" &&
             c.body?.message_id === prompt4Id &&
             typeof c.body?.text === "string" &&
-            c.body.text.includes("Password change cancelled.")
+            c.body.text.includes("تم إلغاء تغيير الباسورد.")
         ),
       3000,
       "interrupted password prompt closed"
@@ -2296,7 +2372,7 @@ describe("Hub Daemon integration", () => {
         c.method === "editMessageText" &&
         c.body?.message_id === prompt4Id &&
         typeof c.body?.text === "string" &&
-        c.body.text.includes("Password change cancelled.")
+        c.body.text.includes("تم إلغاء تغيير الباسورد.")
     );
     expect(interruptEdit?.body?.reply_markup).toEqual({
       inline_keyboard: [],
@@ -2366,14 +2442,14 @@ describe("Hub Daemon integration", () => {
         c.method === "answerCallbackQuery" &&
         c.body?.callback_query_id === "cb_9952"
     );
-    expect(expiredAnswer?.body?.text).toBe("This prompt is already closed.");
+    expect(expiredAnswer?.body?.text).toBe("الطلب ده اتقفل خلاص.");
     expect(
       mockServer.calls.some(
         (c) =>
           c.method === "editMessageText" &&
           c.body?.message_id === promptId &&
           typeof c.body?.text === "string" &&
-          c.body.text.includes("Password change cancelled.")
+          c.body.text.includes("تم إلغاء تغيير الباسورد.")
       )
     ).toBe(false);
   });
