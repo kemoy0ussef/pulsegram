@@ -101,9 +101,9 @@ describe("callback_data codec", () => {
     );
   });
 
-  it("builds main reply keyboard without is_persistent: true while preserving resize_keyboard and buttons", () => {
+  it("builds persistent main reply keyboard while preserving resize_keyboard and buttons", () => {
     const regular = buildMainReplyKeyboard(false);
-    expect(regular.is_persistent).not.toBe(true);
+    expect(regular.is_persistent).toBe(true);
     expect(regular.resize_keyboard).toBe(true);
     expect(regular.input_field_placeholder).toBe(
       "Choose a command or reply..."
@@ -115,7 +115,7 @@ describe("callback_data codec", () => {
     ]);
 
     const admin = buildMainReplyKeyboard(true);
-    expect(admin.is_persistent).not.toBe(true);
+    expect(admin.is_persistent).toBe(true);
     expect(admin.resize_keyboard).toBe(true);
     expect(admin.input_field_placeholder).toBe("Choose a command or reply...");
     expect(admin.keyboard).toEqual([

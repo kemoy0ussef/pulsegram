@@ -83,6 +83,7 @@ export const buildMainReplyKeyboard = (
   }
   return {
     keyboard,
+    is_persistent: true,
     resize_keyboard: true,
     input_field_placeholder: "Choose a command or reply...",
   };
