@@ -1,6 +1,6 @@
 {
   "name": "pulsegram",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Unified Telegram notification, interactive prompt, and two-way relay toolkit (SDK, CLI, and MCP server)",
   "keywords": [
     "alerts",
