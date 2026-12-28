@@ -54,6 +54,7 @@ export type {
   BotMiddleware,
   BotRegistrationConfig,
   BotRegistrationContext,
+  BotReplyFileOptions,
   BotStagesConfig,
   BotStartContext,
   BotUserState,

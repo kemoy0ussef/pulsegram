@@ -938,7 +938,7 @@ export const createRemoteExtensionBridge = (
         teardownSession(
           session,
           "Remote bot stream did not attach in time",
-          false
+          true
         );
       }
     }, PENDING_STREAM_TIMEOUT_MS);
@@ -977,9 +977,10 @@ export const createRemoteExtensionBridge = (
 
     session.streamRes = res;
     res.writeHead(200, {
-      "content-type": "text/event-stream",
+      "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache",
       connection: "keep-alive",
+      "x-accel-buffering": "no",
     });
     res.write(": connected\n\n");
 

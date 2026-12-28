@@ -250,7 +250,9 @@ export const runDoctorCommand = async (
   let hasDbPasswordHash = false;
   try {
     if (existsSync(getDatabasePath(config.dataDir))) {
-      const db = openPulsegramDatabase(config.dataDir);
+      const db = openPulsegramDatabase(config.dataDir, {
+        checkpointOnClose: false,
+      });
       try {
         const repos = createRepositories(db);
         const storedHash = repos.getState(REGISTRATION_PASSWORD_HASH_STATE_KEY);
@@ -303,6 +305,16 @@ export const runDoctorCommand = async (
       name: "registration_password",
       status: "ok",
       detail: "Configured (hashed in SQLite bot_state)",
+    };
+  } else if (
+    process.env.PULSEGRAM_BOT_EXTENSION !== undefined &&
+    process.env.PULSEGRAM_BOT_EXTENSION.trim().length > 0
+  ) {
+    passwordCheck = {
+      name: "registration_password",
+      status: "warn",
+      detail:
+        "No registration password set; assuming PULSEGRAM_BOT_EXTENSION handles registration (e.g. open mode or beforeRegister)",
     };
   } else {
     passwordCheck = {

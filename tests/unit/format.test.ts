@@ -5,10 +5,29 @@ import {
   escapeHtml,
   formatAlertHtmlChunks,
   formatAlertPlainText,
+  sliceSafeUtf16,
   splitCaptionForTelegram,
   TELEGRAM_MAX_CAPTION_LENGTH,
   TELEGRAM_MAX_MESSAGE_LENGTH,
 } from "../../src/core/format.js";
+
+const hasLoneSurrogate = (str: string): boolean => {
+  for (let i = 0; i < str.length; i += 1) {
+    // oxlint-disable-next-line unicorn/prefer-code-point -- must inspect raw UTF-16 code units to detect lone surrogates
+    const code = str.charCodeAt(i);
+    if (code >= 0xd8_00 && code <= 0xdb_ff) {
+      // oxlint-disable-next-line unicorn/prefer-code-point -- must inspect raw UTF-16 code units to detect lone surrogates
+      const next = str.charCodeAt(i + 1);
+      if (!(next >= 0xdc_00 && next <= 0xdf_ff)) {
+        return true;
+      }
+      i += 1;
+    } else if (code >= 0xdc_00 && code <= 0xdf_ff) {
+      return true;
+    }
+  }
+  return false;
+};
 
 describe("format utilities", () => {
   it("escapes HTML special characters", () => {
@@ -41,7 +60,7 @@ describe("format utilities", () => {
 
     expect(chunks).toHaveLength(1);
     const [html] = chunks;
-    expect(html).toContain("🚨 <b>طوارئ — Database Down</b>");
+    expect(html).toContain("🚨 <b>عاجل — Database Down</b>");
     expect(html).toContain("<i>المصدر: pg-monitor</i>");
     expect(html).toContain("Primary node &lt;db-1&gt; failed health check");
     expect(html).toContain("• <b>host:</b> <code>db-1.internal</code>");
@@ -149,5 +168,27 @@ describe("format utilities", () => {
       const closeBold = (chunk.match(/<\/b>/gu) ?? []).length;
       expect(openBold).toBe(closeBold);
     }
+  });
+
+  it("never produces lone UTF-16 surrogates when splitting or slicing emoji strings", () => {
+    // Place emoji right across exact boundary (length 1 + 2 = 3, maxUnits = 2)
+    expect(sliceSafeUtf16("a😀b", 2)).toBe("a");
+    expect(sliceSafeUtf16("a😀b", 3)).toBe("a😀");
+    expect(hasLoneSurrogate(sliceSafeUtf16("a😀b", 2))).toBe(false);
+
+    // Odd maxLength with continuous emojis forces split between surrogate pairs
+    const emojis = "😀".repeat(2500);
+    const chunks = chunkTextForTelegram(emojis, 101, (s) => s);
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const chunk of chunks) {
+      expect(chunk.length).toBeLessThanOrEqual(101);
+      expect(hasLoneSurrogate(chunk)).toBe(false);
+    }
+    expect(chunks.join("")).toBe(emojis);
+
+    const prefixed = `x${"🚀".repeat(500)}`;
+    const caption = splitCaptionForTelegram(prefixed, 101);
+    expect(hasLoneSurrogate(caption.captionHtml)).toBe(false);
+    expect(hasLoneSurrogate(caption.overflowRawText ?? "")).toBe(false);
   });
 });

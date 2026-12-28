@@ -73,7 +73,8 @@ const parseAttachmentType = (
     value === "document" ||
     value === "audio" ||
     value === "voice" ||
-    value === "video"
+    value === "video" ||
+    value === "other"
   ) {
     return value;
   }
@@ -411,6 +412,18 @@ export interface PulsegramRepositories {
     cooldownMs: number,
     nowMs?: number
   ) => DedupeCheckResult;
+  readonly checkDedupe: (
+    chatId: number,
+    dedupeKey: string,
+    cooldownMs: number,
+    nowMs?: number
+  ) => DedupeCheckResult;
+  readonly recordDedupeDelivered: (
+    chatId: number,
+    dedupeKey: string,
+    cooldownMs: number,
+    nowMs?: number
+  ) => void;
   readonly insertMessage: (input: InsertMessageInput) => MessageRecord;
   readonly updateMessageText: (
     chatId: number,
@@ -763,6 +776,67 @@ export const createRepositories = (
         previousSuppressedCount: 0,
       };
     });
+
+  const checkDedupe = (
+    chatId: number,
+    dedupeKey: string,
+    cooldownMs: number,
+    nowMs: number = Date.now()
+  ): DedupeCheckResult =>
+    transaction(() => {
+      const existing = db
+        .prepare(
+          "SELECT last_sent_at, cooldown_ms, suppressed_count FROM dedupe_state WHERE chat_id = ? AND dedupe_key = ?"
+        )
+        .get(chatId, dedupeKey);
+
+      if (isRecord(existing)) {
+        const lastSentAt = numOrZero(existing.last_sent_at);
+        const activeCooldown =
+          cooldownMs > 0 ? cooldownMs : numOrZero(existing.cooldown_ms);
+        const currentSuppressed = numOrZero(existing.suppressed_count);
+
+        if (nowMs - lastSentAt < activeCooldown) {
+          const nextSuppressed = currentSuppressed + 1;
+          db.prepare(
+            "UPDATE dedupe_state SET suppressed_count = ? WHERE chat_id = ? AND dedupe_key = ?"
+          ).run(nextSuppressed, chatId, dedupeKey);
+          return {
+            suppressed: true,
+            suppressedCount: nextSuppressed,
+            previousSuppressedCount: currentSuppressed,
+          };
+        }
+
+        return {
+          suppressed: false,
+          suppressedCount: 0,
+          previousSuppressedCount: currentSuppressed,
+        };
+      }
+
+      return {
+        suppressed: false,
+        suppressedCount: 0,
+        previousSuppressedCount: 0,
+      };
+    });
+
+  const recordDedupeDelivered = (
+    chatId: number,
+    dedupeKey: string,
+    cooldownMs: number,
+    nowMs: number = Date.now()
+  ): void => {
+    db.prepare(
+      `INSERT INTO dedupe_state (chat_id, dedupe_key, last_sent_at, cooldown_ms, suppressed_count)
+       VALUES (?, ?, ?, ?, 0)
+       ON CONFLICT(chat_id, dedupe_key) DO UPDATE SET
+         last_sent_at = excluded.last_sent_at,
+         cooldown_ms = excluded.cooldown_ms,
+         suppressed_count = 0`
+    ).run(chatId, dedupeKey, nowMs, cooldownMs);
+  };
 
   const insertMessage = (input: InsertMessageInput): MessageRecord => {
     const id = input.id ?? randomUUID();
@@ -1435,6 +1509,8 @@ export const createRepositories = (
     recordFailedPasswordAttempt,
     clearRegistrationAttempt,
     checkAndRecordDedupe,
+    checkDedupe,
+    recordDedupeDelivered,
     insertMessage,
     updateMessageText,
     deleteMessageByTelegramId,

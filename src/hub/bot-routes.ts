@@ -5,6 +5,7 @@ import path from "node:path";
 import { buildCustomInlineKeyboard } from "../bot/buttons.js";
 import type { InlineButtonSpec } from "../bot/buttons.js";
 import { editBotMessage, sendBotMessage } from "../bot/context.js";
+import { MAX_FLOW_WAIT_CHUNK_MS } from "../bot/flows.js";
 import type { BotFlowManager } from "../bot/flows.js";
 import {
   BotCallbackAnswerBodySchema,
@@ -12,6 +13,9 @@ import {
   BotDeleteBodySchema,
   BotEditBodySchema,
   BotFlowAskBodySchema,
+  BotFlowFinalizeBodySchema,
+  BotFlowStartBodySchema,
+  BotFlowWaitBodySchema,
   BotRefreshKeyboardBodySchema,
   BotReplyBodySchema,
   BotReplyFileJsonBodySchema,
@@ -261,6 +265,9 @@ const handleBotFlowAskRoute = async (
   res: ServerResponse
 ): Promise<void> => {
   const body = BotFlowAskBodySchema.parse(await readJsonBody(req));
+  if (res.destroyed || res.writableEnded) {
+    return;
+  }
   const ac = new AbortController();
   const onClose = (): void => {
     if (!res.writableEnded) {
@@ -281,6 +288,7 @@ const handleBotFlowAskRoute = async (
         source: body.source,
         silent: body.silent,
         correlationId: body.correlationId,
+        sensitive: body.sensitive,
         onMismatch: "resolve",
         maxReprompts: 0,
       },
@@ -291,6 +299,100 @@ const handleBotFlowAskRoute = async (
     }
   } finally {
     res.off("close", onClose);
+  }
+};
+
+const handleBotFlowStartRoute = async (
+  deps: BotRoutesDeps,
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> => {
+  const body = BotFlowStartBodySchema.parse(await readJsonBody(req));
+  if (res.destroyed || res.writableEnded) {
+    return;
+  }
+  const prompt = await deps.flows.startAttempt({
+    chatId: body.chatId,
+    question: body.question,
+    buttons: body.buttons,
+    ttlMs: body.ttlMs,
+    allowUnreplied: body.allowUnreplied,
+    editOnClose: body.editOnClose,
+    source: body.source,
+    silent: body.silent,
+    correlationId: body.correlationId,
+    sensitive: body.sensitive,
+  });
+  if (!res.writableEnded) {
+    sendJson(res, 200, { prompt });
+  }
+};
+
+const handleBotFlowWaitRoute = async (
+  deps: BotRoutesDeps,
+  promptId: string,
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> => {
+  const body = BotFlowWaitBodySchema.parse(await readJsonBody(req));
+  if (res.destroyed || res.writableEnded) {
+    return;
+  }
+  const cappedTimeoutMs = Math.min(
+    MAX_FLOW_WAIT_CHUNK_MS,
+    Math.max(1, body.timeoutMs ?? MAX_FLOW_WAIT_CHUNK_MS)
+  );
+  const ac = new AbortController();
+  const onClose = (): void => {
+    if (!res.writableEnded) {
+      ac.abort();
+    }
+  };
+  res.once("close", onClose);
+  try {
+    const outcome = await deps.flows.waitAttempt(
+      promptId,
+      cappedTimeoutMs,
+      ac.signal
+    );
+    if (!res.writableEnded) {
+      if (outcome.kind === "settled") {
+        sendJson(res, 200, {
+          status: "settled",
+          result: {
+            status: outcome.prompt.status,
+            promptId: outcome.prompt.id,
+            telegramMessageId: outcome.prompt.telegramMessageId,
+            matched: outcome.prompt.status === "answered",
+            text: outcome.prompt.answerText,
+            value: outcome.prompt.answerValue,
+            source: outcome.prompt.answerSource,
+            answerMessageId: outcome.prompt.answerMessageId,
+            answeredAt: outcome.prompt.answeredAt,
+          },
+        });
+      } else {
+        sendJson(res, 200, { status: outcome.kind });
+      }
+    }
+  } finally {
+    res.off("close", onClose);
+  }
+};
+
+const handleBotFlowFinalizeRoute = async (
+  deps: BotRoutesDeps,
+  promptId: string,
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> => {
+  const body = BotFlowFinalizeBodySchema.parse(await readJsonBody(req));
+  if (res.destroyed || res.writableEnded) {
+    return;
+  }
+  const result = await deps.flows.finalizeAttempt(promptId, body.reason);
+  if (!res.writableEnded) {
+    sendJson(res, 200, { result });
   }
 };
 
@@ -399,14 +501,28 @@ const routeBotActionEndpoints = async (
     return true;
   }
 
-  if (
-    sub === "flows" &&
-    segments.length === 4 &&
-    seg3 === "ask" &&
-    method === "POST"
-  ) {
-    await handleBotFlowAskRoute(deps, req, res);
-    return true;
+  if (sub === "flows" && method === "POST") {
+    if (segments.length === 4 && seg3 === "ask") {
+      await handleBotFlowAskRoute(deps, req, res);
+      return true;
+    }
+    if (segments.length === 4 && seg3 === "start") {
+      await handleBotFlowStartRoute(deps, req, res);
+      return true;
+    }
+    if (segments.length === 5 && seg3 !== undefined && seg4 === "wait") {
+      await handleBotFlowWaitRoute(deps, decodeURIComponent(seg3), req, res);
+      return true;
+    }
+    if (segments.length === 5 && seg3 !== undefined && seg4 === "finalize") {
+      await handleBotFlowFinalizeRoute(
+        deps,
+        decodeURIComponent(seg3),
+        req,
+        res
+      );
+      return true;
+    }
   }
 
   return false;

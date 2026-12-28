@@ -19,7 +19,7 @@ const SEVERITY_LABEL: Readonly<Record<AlertLevel, string>> = {
   success: "تمام",
   warn: "تحذير",
   error: "خطأ",
-  critical: "طوارئ",
+  critical: "عاجل",
 };
 
 const formatSuppressedCountText = (count: number): string =>
@@ -38,6 +38,24 @@ export const escapeHtml = (input: string): string =>
 
 const isHighSurrogate = (code: number | undefined): boolean =>
   code !== undefined && code >= 0xd8_00 && code <= 0xdb_ff;
+
+/**
+ * Slices a string to at most `maxUnits` UTF-16 code units without splitting
+ * a surrogate pair (e.g. an emoji) at the cut boundary.
+ */
+export const sliceSafeUtf16 = (text: string, maxUnits: number): string => {
+  if (maxUnits <= 0) {
+    return "";
+  }
+  if (text.length <= maxUnits) {
+    return text;
+  }
+  // oxlint-disable-next-line unicorn/prefer-code-point -- must inspect raw UTF-16 code unit to detect a trailing high surrogate
+  const end = isHighSurrogate(text.charCodeAt(maxUnits - 1))
+    ? maxUnits - 1
+    : maxUnits;
+  return text.slice(0, end);
+};
 
 const findBestRawSplitIndex = (
   text: string,
@@ -77,7 +95,8 @@ const findBestRawSplitIndex = (
   if (
     maxRawIndex > 1 &&
     maxRawIndex < text.length &&
-    isHighSurrogate(text.codePointAt(maxRawIndex - 1))
+    // oxlint-disable-next-line unicorn/prefer-code-point -- must inspect raw UTF-16 code unit; codePointAt decodes valid pairs past 0xDBFF
+    isHighSurrogate(text.charCodeAt(maxRawIndex - 1))
   ) {
     return maxRawIndex - 1;
   }

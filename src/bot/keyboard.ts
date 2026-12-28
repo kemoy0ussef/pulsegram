@@ -367,8 +367,14 @@ export const resolveMenuButtonMatch = (
     }
   }
 
+  const hiddenBuiltins = new Set<BuiltinMenuButtonId>(
+    extension?.keyboard?.hideBuiltins
+  );
   const effectiveLabels = resolveEffectiveBuiltinLabels(extension);
   for (const builtinId of ALL_BUILTIN_IDS) {
+    if (hiddenBuiltins.has(builtinId)) {
+      continue;
+    }
     if (effectiveLabels[builtinId] === trimmed) {
       return {
         kind: "builtin",
@@ -379,6 +385,9 @@ export const resolveMenuButtonMatch = (
   }
 
   for (const builtinId of ALL_BUILTIN_IDS) {
+    if (hiddenBuiltins.has(builtinId)) {
+      continue;
+    }
     if (LEGACY_MENU_BUTTON_LABELS[builtinId] === trimmed) {
       return {
         kind: "builtin",

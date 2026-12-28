@@ -18,10 +18,12 @@ export const getDatabasePath = (dataDir: string): string =>
   path.join(dataDir, DB_FILENAME);
 
 export const openPulsegramDatabase = (
-  dataDirOrMemory: string
+  dataDirOrMemory: string,
+  options?: { readonly checkpointOnClose?: boolean | undefined }
 ): PulsegramDatabase => {
   const isMemory = dataDirOrMemory === ":memory:";
   const dbPath = isMemory ? ":memory:" : getDatabasePath(dataDirOrMemory);
+  const checkpointOnClose = options?.checkpointOnClose ?? true;
 
   if (!isMemory) {
     mkdirSync(dataDirOrMemory, { recursive: true });
@@ -59,7 +61,7 @@ export const openPulsegramDatabase = (
       return;
     }
     closed = true;
-    if (!isMemory) {
+    if (!isMemory && checkpointOnClose) {
       try {
         db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
       } catch {

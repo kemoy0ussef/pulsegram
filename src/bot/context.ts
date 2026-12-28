@@ -290,7 +290,8 @@ export interface BotContextFactory {
     user: TelegramUser | null,
     reason: "self" | "admin",
     removedByAdminId: number | undefined,
-    signal: AbortSignal
+    signal: AbortSignal,
+    removedReceiver?: ReceiverRecord | null
   ) => BotLeaveContext;
 }
 
@@ -320,13 +321,14 @@ export const createBotContextFactory = (
     chatId: number,
     user: TelegramUser | null,
     signal: AbortSignal,
-    receiverOverride?: ReceiverRecord | null
+    receiverOverride?: ReceiverRecord | null,
+    baseOptions?: { readonly isRegistered?: boolean | undefined }
   ): BotContext => {
     const receiver =
       receiverOverride === undefined
         ? repos.getReceiverById(chatId)
         : receiverOverride;
-    const isRegistered = receiver !== null;
+    const isRegistered = baseOptions?.isRegistered ?? receiver !== null;
     const isAdmin = isRegistered && isAdminUser(chatId);
     const state = createBotUserState(repos, chatId);
     const locals: Record<string, unknown> = {};
@@ -511,8 +513,17 @@ export const createBotContextFactory = (
       message: msg,
       text,
     }),
-    createLeaveContext: (chatId, user, reason, removedByAdminId, signal) => ({
-      ...createBaseContext(chatId, user, signal),
+    createLeaveContext: (
+      chatId,
+      user,
+      reason,
+      removedByAdminId,
+      signal,
+      removedReceiver
+    ) => ({
+      ...createBaseContext(chatId, user, signal, removedReceiver ?? null, {
+        isRegistered: false,
+      }),
       reason,
       removedByAdminId,
     }),

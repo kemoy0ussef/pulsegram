@@ -709,7 +709,7 @@ export const createHubHttpClient = (
     const allowUnreplied = opts.allowUnreplied ?? true;
     const deadline = Date.now() + totalTimeoutMs;
 
-    const loop = async (): Promise<HubWaitMessageResult> => {
+    while (true) {
       if (opts.signal?.aborted === true) {
         throw createAbortError();
       }
@@ -728,6 +728,7 @@ export const createHubHttpClient = (
       if (opts.to !== undefined) {
         qs.set("to", String(opts.to));
       }
+      // oxlint-disable-next-line no-await-in-loop -- intentional sequential chunked long-poll to avoid async recursion heap growth
       const result = await requestJson(
         `/v1/messages/${String(tgId)}/wait?${qs.toString()}`,
         WaitMessageResultSchema,
@@ -736,19 +737,15 @@ export const createHubHttpClient = (
       if (result.status === "replied" || Date.now() >= deadline) {
         return result;
       }
-      return await loop();
-    };
-
-    return await loop();
+    }
   };
 
   const waitPrompt: HubHttpClient["waitPrompt"] = async (id, opts = {}) => {
     const totalTimeoutMs = Math.max(50, opts.timeoutMs ?? 60_000);
     const deadline = Date.now() + totalTimeoutMs;
+    let lastResult: HubWaitPromptResult | null = null;
 
-    const loop = async (
-      lastResult: HubWaitPromptResult | null
-    ): Promise<HubWaitPromptResult> => {
+    while (true) {
       if (opts.signal?.aborted === true) {
         throw createAbortError();
       }
@@ -761,18 +758,17 @@ export const createHubHttpClient = (
         Math.max(50, remaining)
       );
       const qs = new URLSearchParams({ timeoutMs: String(chunkMs) });
+      // oxlint-disable-next-line no-await-in-loop -- intentional sequential chunked long-poll to avoid async recursion heap growth
       const result = await requestJson(
         `/v1/prompts/${encodeURIComponent(id)}/wait?${qs.toString()}`,
         WaitPromptResultSchema,
         { method: "GET", signal: opts.signal ?? null }
       );
+      lastResult = result;
       if (result.status !== "pending" || Date.now() >= deadline) {
         return result;
       }
-      return await loop(result);
-    };
-
-    return await loop(null);
+    }
   };
 
   const subscribe: HubHttpClient["subscribe"] = (handlers, externalSignal) => {
@@ -802,13 +798,11 @@ export const createHubHttpClient = (
         const decoder = new TextDecoder();
         let buffer = "";
 
-        const readNext = async (): Promise<void> => {
-          if (controller.signal.aborted) {
-            return;
-          }
+        while (!controller.signal.aborted) {
+          // oxlint-disable-next-line no-await-in-loop -- intentional sequential SSE frame read loop to avoid async recursion heap growth
           const chunk = await reader.read();
           if (chunk.done) {
-            return;
+            break;
           }
           if (chunk.value instanceof Uint8Array) {
             buffer += decoder.decode(chunk.value, { stream: true });
@@ -818,10 +812,7 @@ export const createHubHttpClient = (
               processSseFrame(frame, handlers);
             }
           }
-          await readNext();
-        };
-
-        await readNext();
+        }
       } catch (error) {
         if (!controller.signal.aborted && !isAbortError(error)) {
           handlers.onError?.(
@@ -853,34 +844,6 @@ export const createHubHttpClient = (
 
     sendFile: async (fileInput, opts) => {
       const normalized = normalizeFileInput(fileInput);
-      if (config.isLocalHub && "path" in normalized) {
-        return await postJson(
-          "/v1/messages/file",
-          {
-            to: opts.to,
-            all: opts.all,
-            filePath: path.resolve(normalized.path),
-            kind: opts.kind ?? "document",
-            filename: normalized.filename,
-            mimeType: normalized.mimeType,
-            caption: opts.caption,
-            level: opts.level,
-            source: opts.source,
-            silent: opts.silent,
-            force: opts.force,
-            dedupeKey: opts.dedupeKey,
-            cooldownMs: opts.cooldownMs,
-            buttons: opts.buttons,
-            inlineButtons: opts.inlineButtons,
-            ttlMs: opts.ttlMs,
-            allowUnreplied: opts.allowUnreplied,
-            editOnClose: opts.editOnClose,
-            replyToMessageId: opts.replyToMessageId,
-          },
-          SendResultSchema
-        );
-      }
-
       const form = await buildMultipartFileForm(normalized, opts);
       return await requestJson("/v1/messages/file", SendResultSchema, {
         method: "POST",
@@ -890,34 +853,6 @@ export const createHubHttpClient = (
 
     broadcastFile: async (fileInput, opts) => {
       const normalized = normalizeFileInput(fileInput);
-      if (config.isLocalHub && "path" in normalized) {
-        return await postJson(
-          "/v1/messages/file",
-          {
-            to: opts.to,
-            all: opts.all,
-            filePath: path.resolve(normalized.path),
-            kind: opts.kind ?? "document",
-            filename: normalized.filename,
-            mimeType: normalized.mimeType,
-            caption: opts.caption,
-            level: opts.level,
-            source: opts.source,
-            silent: opts.silent,
-            force: opts.force,
-            dedupeKey: opts.dedupeKey,
-            cooldownMs: opts.cooldownMs,
-            buttons: opts.buttons,
-            inlineButtons: opts.inlineButtons,
-            ttlMs: opts.ttlMs,
-            allowUnreplied: opts.allowUnreplied,
-            editOnClose: opts.editOnClose,
-            replyToMessageId: opts.replyToMessageId,
-          },
-          BroadcastResultSchema
-        );
-      }
-
       const form = await buildMultipartFileForm(normalized, opts);
       return await requestJson("/v1/messages/file", BroadcastResultSchema, {
         method: "POST",

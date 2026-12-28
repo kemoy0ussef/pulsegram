@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
@@ -12,7 +12,7 @@ import {
   resolveConfig,
   saveConfigFile,
 } from "../core/config.js";
-import { createValidationError } from "../core/errors.js";
+import { createConfigError, createValidationError } from "../core/errors.js";
 import { createLogger } from "../core/logger.js";
 import {
   ensureDaemonRunning,
@@ -830,7 +830,21 @@ const runDaemonStart = async (
   let resolvedExtensionPath: string | undefined;
   if (extensionPath !== undefined && extensionPath.trim().length > 0) {
     resolvedExtensionPath = path.resolve(extensionPath.trim());
-    extension = await loadBotExtensionFromFile(resolvedExtensionPath);
+    if (foreground) {
+      extension = await loadBotExtensionFromFile(resolvedExtensionPath);
+    } else {
+      if (!existsSync(resolvedExtensionPath)) {
+        throw createConfigError(
+          `Bot extension file not found: ${resolvedExtensionPath}`
+        );
+      }
+      const stat = statSync(resolvedExtensionPath);
+      if (!stat.isFile()) {
+        throw createConfigError(
+          `Bot extension path is not a regular file: ${resolvedExtensionPath}`
+        );
+      }
+    }
   }
 
   if (foreground) {
@@ -959,7 +973,11 @@ export const runDaemonCommand = async (
     case "restart": {
       const noAuthConfig = resolveConfig(clientCfg, { requireAuth: false });
       await stopDaemon(noAuthConfig);
-      return await runDaemonStart(false, globals, extensionPath);
+      return await runDaemonStart(
+        parsed.values.foreground,
+        globals,
+        extensionPath
+      );
     }
     default: {
       throw createValidationError(

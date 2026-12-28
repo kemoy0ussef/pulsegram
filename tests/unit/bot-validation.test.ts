@@ -452,4 +452,58 @@ describe("validateBotExtension", () => {
       });
     }).toThrow(PulsegramError);
   });
+
+  it("rejects showInMenu command descriptions exceeding 256 chars, mixed stage hook+payload objects, and non-function runtime handlers", () => {
+    expect(() => {
+      validateBotExtension({
+        commands: [
+          {
+            name: "longdesc",
+            showInMenu: true,
+            description: "x".repeat(257),
+            handler: noop,
+          },
+        ],
+      });
+    }).toThrow(PulsegramError);
+
+    expect(() => {
+      validateRawExtension({
+        stages: {
+          help: {
+            mode: "after",
+            text: "Mixed payload key",
+          },
+        },
+      });
+    }).toThrow(PulsegramError);
+
+    expect(() => {
+      validateRawExtension({
+        stages: {
+          help: {
+            handler: "not-a-fn",
+          },
+        },
+      });
+    }).toThrow(PulsegramError);
+
+    const invalidHandlerExtensions: readonly unknown[] = [
+      { menuButtons: [{ id: "b1", label: "Btn", handler: "nope" }] },
+      { commands: [{ name: "cmd1", handler: 123 }] },
+      { actions: [{ id: "act1", handler: null }] },
+      { registration: { beforeRegister: "nope" } },
+      { registration: { beforeFinalizeRegister: 42 } },
+      { keyboard: { layout: "nope" } },
+      { middleware: [noop, "nope"] },
+      { onMessage: "nope" },
+      { onError: {} },
+    ];
+
+    for (const raw of invalidHandlerExtensions) {
+      expect(() => {
+        validateRawExtension(raw);
+      }).toThrow(PulsegramError);
+    }
+  });
 });

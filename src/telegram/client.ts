@@ -6,6 +6,7 @@ import { createValidationError } from "../core/errors.js";
 import {
   chunkTextForTelegram,
   escapeHtml,
+  sliceSafeUtf16,
   splitCaptionForTelegram,
   TELEGRAM_MAX_MESSAGE_LENGTH,
 } from "../core/format.js";
@@ -64,6 +65,7 @@ export interface SendMessageParams {
   readonly replyMarkup?: TelegramReplyMarkup | undefined;
   readonly oversizeMode?: OversizeMode | undefined;
   readonly oversizeFilename?: string | undefined;
+  readonly oversizeCaption?: string | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -309,7 +311,7 @@ export class TelegramClient {
           filename,
           mimeType: "text/plain; charset=utf-8",
         },
-        caption: OVERSIZE_DOCUMENT_CAPTION,
+        caption: params.oversizeCaption ?? OVERSIZE_DOCUMENT_CAPTION,
         parseMode: null,
         disableNotification: params.disableNotification,
         replyToMessageId: params.replyToMessageId,
@@ -627,8 +629,9 @@ export class TelegramClient {
         captionToSend = captionHtml;
         overflowRawText = overflow;
       } else if (params.caption.length > 1024) {
-        captionToSend = `${params.caption.slice(0, 1023)}…`;
-        overflowRawText = params.caption.slice(1023);
+        const head = sliceSafeUtf16(params.caption, 1023);
+        captionToSend = `${head}…`;
+        overflowRawText = params.caption.slice(head.length);
       } else {
         captionToSend = params.caption;
       }

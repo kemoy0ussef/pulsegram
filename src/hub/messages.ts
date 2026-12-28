@@ -132,6 +132,7 @@ export const TG_PROMPT_FOOTERS = {
   expiredWithIcon: "⏱️ <b>انتهى الوقت</b>",
   selected: (escapedLabel: string): string => `<b>اخترت:</b> ${escapedLabel}`,
   answered: (escapedText: string): string => `<b>الرد:</b> ${escapedText}`,
+  answeredSensitive: "🔒 <b>تم الاستلام (مخفي)</b>",
 } as const;
 
 export const TG_MESSAGES = {

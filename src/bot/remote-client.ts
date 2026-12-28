@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { readHubSecretIfExists, resolveConfig } from "../core/config.js";
@@ -6,6 +6,7 @@ import {
   createAuthError,
   createHubUnavailableError,
   createValidationError,
+  PulsegramError,
 } from "../core/errors.js";
 import { createLogger } from "../core/logger.js";
 import type { Logger } from "../core/logger.js";
@@ -15,8 +16,8 @@ import type {
   PulsegramClient,
   PulsegramClientConfig,
   SdkFileInput,
-  SendFileOptions,
 } from "../sdk/types.js";
+import { TELEGRAM_MAX_UPLOAD_BYTES } from "../telegram/client.js";
 import { abortableSleep } from "../telegram/retry.js";
 import { runWithMiddleware } from "./context.js";
 import { serializeBotManifest } from "./remote-protocol.js";
@@ -37,6 +38,7 @@ import type {
   BotLeaveContext,
   BotMessageContext,
   BotRegistrationContext,
+  BotReplyFileOptions,
   BotStartContext,
   BotUserState,
   BotVisibilityContext,
@@ -47,6 +49,7 @@ import { validateBotExtension } from "./validate.js";
 const DEFAULT_ASK_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_REPROMPTS = 2;
 const MIN_REPROMPT_REMAINING_MS = 500;
+const MAX_SINGLE_WAIT_CHUNK_MS = 250_000;
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 250;
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 10_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
@@ -173,7 +176,7 @@ interface HubRpcTransport {
   readonly replyFile: (
     chatId: number,
     file: SdkFileInput,
-    options?: Omit<SendFileOptions, "to">,
+    options?: BotReplyFileOptions,
     signal?: AbortSignal
   ) => Promise<number | null>;
 }
@@ -200,6 +203,19 @@ const parseErrorMessage = async (response: Response): Promise<string> => {
   return `HTTP ${String(response.status)}`;
 };
 
+class RemoteConflictError extends PulsegramError {
+  readonly statusCode = 409;
+
+  constructor(message: string) {
+    super("VALIDATION_ERROR", message);
+    this.name = "RemoteConflictError";
+  }
+}
+
+const isNonRetryableReconnectError = (error: unknown): boolean =>
+  error instanceof RemoteConflictError ||
+  (error instanceof PulsegramError && error.code === "AUTH_ERROR");
+
 const throwForHttpStatus = async (
   response: Response,
   pathname: string
@@ -208,11 +224,63 @@ const throwForHttpStatus = async (
   if (response.status === 401 || response.status === 403) {
     throw createAuthError(`Hub auth failed on ${pathname}: ${message}`);
   }
-  if (response.status === 400 || response.status === 409) {
+  if (response.status === 409) {
+    throw new RemoteConflictError(message);
+  }
+  if (response.status === 400) {
     throw createValidationError(message);
   }
   throw createHubUnavailableError(
     `Hub request ${pathname} failed (${String(response.status)}): ${message}`
+  );
+};
+
+const appendFileToReplyForm = async (
+  form: FormData,
+  file: SdkFileInput
+): Promise<void> => {
+  if (typeof file === "string") {
+    const resolved = path.resolve(file);
+    const info = await stat(resolved);
+    if (info.size > TELEGRAM_MAX_UPLOAD_BYTES) {
+      throw createValidationError(
+        `File "${resolved}" is ${String(info.size)} bytes, exceeding Telegram's 50 MB upload limit`
+      );
+    }
+    const data = await readFile(resolved);
+    form.set("file", new Blob([data]), path.basename(resolved));
+    return;
+  }
+
+  if ("path" in file) {
+    const resolved = path.resolve(file.path);
+    const info = await stat(resolved);
+    if (info.size > TELEGRAM_MAX_UPLOAD_BYTES) {
+      throw createValidationError(
+        `File "${resolved}" is ${String(info.size)} bytes, exceeding Telegram's 50 MB upload limit`
+      );
+    }
+    const data = await readFile(resolved);
+    form.set(
+      "file",
+      new Blob([data], { type: file.mimeType ?? "application/octet-stream" }),
+      file.filename ?? path.basename(resolved)
+    );
+    return;
+  }
+
+  if (file.buffer.byteLength > TELEGRAM_MAX_UPLOAD_BYTES) {
+    throw createValidationError(
+      `Buffer "${file.filename}" is ${String(file.buffer.byteLength)} bytes, exceeding Telegram's 50 MB upload limit`
+    );
+  }
+  const bytes = Uint8Array.from(file.buffer);
+  form.set(
+    "file",
+    new Blob([bytes], {
+      type: file.mimeType ?? "application/octet-stream",
+    }),
+    file.filename
   );
 };
 
@@ -281,28 +349,7 @@ const createHubRpcTransport = (
       form.set("inlineButtons", JSON.stringify(options.inlineButtons));
     }
 
-    if (typeof file === "string") {
-      const resolved = path.resolve(file);
-      const data = readFileSync(resolved);
-      form.set("file", new Blob([data]), path.basename(resolved));
-    } else if ("path" in file) {
-      const resolved = path.resolve(file.path);
-      const data = readFileSync(resolved);
-      form.set(
-        "file",
-        new Blob([data], { type: file.mimeType ?? "application/octet-stream" }),
-        file.filename ?? path.basename(resolved)
-      );
-    } else {
-      const bytes = Uint8Array.from(file.buffer);
-      form.set(
-        "file",
-        new Blob([bytes], {
-          type: file.mimeType ?? "application/octet-stream",
-        }),
-        file.filename
-      );
-    }
+    await appendFileToReplyForm(form, file);
 
     const init: RequestInit = {
       method: "POST",
@@ -312,7 +359,15 @@ const createHubRpcTransport = (
     if (signal !== undefined) {
       init.signal = signal;
     }
-    const response = await fetch(`${baseUrl}/v1/bot/reply-file`, init);
+    let response: Response;
+    try {
+      response = await fetch(`${baseUrl}/v1/bot/reply-file`, init);
+    } catch (error) {
+      throw createHubUnavailableError(
+        `Failed to reach hub at ${baseUrl}/v1/bot/reply-file: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error }
+      );
+    }
     if (!response.ok) {
       return await throwForHttpStatus(response, "/v1/bot/reply-file");
     }
@@ -422,6 +477,176 @@ const evaluateRemoteAskResult = async (
   return { matched, validationMessage };
 };
 
+const finalizeRemoteAttempt = async (
+  transport: HubRpcTransport,
+  promptId: string,
+  reason: "cancelled" | "timed_out"
+): Promise<AskResult | null> => {
+  try {
+    const raw = await transport.json(
+      "POST",
+      `/v1/bot/flows/${encodeURIComponent(promptId)}/finalize`,
+      { reason },
+      AbortSignal.timeout(5000)
+    );
+    return parseAskResult(raw.result);
+  } catch {
+    return null;
+  }
+};
+
+const waitForRemoteFlowAttempt = async (params: {
+  readonly transport: HubRpcTransport;
+  readonly promptId: string;
+  readonly telegramMessageId: number | null;
+  readonly deadlineMs: number;
+  readonly signal: AbortSignal;
+}): Promise<
+  | { readonly kind: "settled"; readonly result: AskResult }
+  | { readonly kind: "finalize"; readonly reason: "cancelled" | "timed_out" }
+> => {
+  const { transport, promptId, deadlineMs, signal } = params;
+  while (true) {
+    if (signal.aborted) {
+      return { kind: "finalize", reason: "cancelled" };
+    }
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      return { kind: "finalize", reason: "timed_out" };
+    }
+    const chunkMs = Math.min(
+      MAX_SINGLE_WAIT_CHUNK_MS,
+      Math.max(50, remainingMs)
+    );
+    let waitResponse: Record<string, unknown>;
+    try {
+      // oxlint-disable-next-line no-await-in-loop -- intentional sequential chunked long-poll to stay below undici's 300s headersTimeout
+      waitResponse = await transport.json(
+        "POST",
+        `/v1/bot/flows/${encodeURIComponent(promptId)}/wait`,
+        { timeoutMs: chunkMs },
+        signal
+      );
+    } catch (error) {
+      if (signal.aborted) {
+        return { kind: "finalize", reason: "cancelled" };
+      }
+      throw error;
+    }
+
+    if (waitResponse.status === "settled") {
+      return { kind: "settled", result: parseAskResult(waitResponse.result) };
+    }
+    if (waitResponse.status === "aborted") {
+      return { kind: "finalize", reason: "cancelled" };
+    }
+  }
+};
+
+const buildRemoteFlowStartPayload = (
+  chatId: number,
+  question: string,
+  options: BotAskOptions | undefined,
+  remainingAtStart: number
+): Record<string, unknown> => ({
+  chatId,
+  question,
+  buttons: options?.buttons,
+  ttlMs: options?.ttlMs ?? remainingAtStart,
+  allowUnreplied: options?.allowUnreplied,
+  editOnClose: options?.editOnClose,
+  source: options?.source,
+  silent: options?.silent,
+  correlationId: options?.correlationId,
+  sensitive: options?.sensitive,
+});
+
+const runRemoteFlowAttempt = async (params: {
+  readonly transport: HubRpcTransport;
+  readonly chatId: number;
+  readonly question: string;
+  readonly options: BotAskOptions | undefined;
+  readonly deadlineMs: number;
+  readonly signal: AbortSignal;
+}): Promise<AskResult> => {
+  const { transport, chatId, question, options, deadlineMs, signal } = params;
+  const remainingAtStart = deadlineMs - Date.now();
+  if (remainingAtStart <= 0) {
+    return { ...createImmediateCancelledResult(), status: "timed_out" };
+  }
+
+  let startResponse: Record<string, unknown>;
+  try {
+    startResponse = await transport.json(
+      "POST",
+      "/v1/bot/flows/start",
+      buildRemoteFlowStartPayload(chatId, question, options, remainingAtStart),
+      signal
+    );
+  } catch (error) {
+    if (signal.aborted) {
+      return createImmediateCancelledResult();
+    }
+    throw error;
+  }
+
+  const startedPrompt = isRecord(startResponse.prompt)
+    ? startResponse.prompt
+    : undefined;
+  const promptId =
+    startedPrompt !== undefined && typeof startedPrompt.id === "string"
+      ? startedPrompt.id
+      : "";
+  const telegramMessageId =
+    startedPrompt !== undefined &&
+    typeof startedPrompt.telegramMessageId === "number"
+      ? startedPrompt.telegramMessageId
+      : null;
+
+  if (promptId.length === 0) {
+    return createImmediateCancelledResult();
+  }
+
+  const outcome = await waitForRemoteFlowAttempt({
+    transport,
+    promptId,
+    telegramMessageId,
+    deadlineMs,
+    signal,
+  });
+  if (outcome.kind === "settled") {
+    return outcome.result;
+  }
+
+  const finalized = await finalizeRemoteAttempt(
+    transport,
+    promptId,
+    outcome.reason
+  );
+  return (
+    finalized ?? {
+      ...createImmediateCancelledResult(),
+      status: outcome.reason,
+      promptId,
+      telegramMessageId,
+    }
+  );
+};
+
+const shouldStopRemoteAsk = (params: {
+  readonly matched: boolean;
+  readonly onMismatch: "resolve" | "reprompt";
+  readonly attempt: number;
+  readonly maxReprompts: number;
+  readonly deadlineMs: number;
+  readonly signal: AbortSignal;
+}): boolean =>
+  params.matched ||
+  params.onMismatch === "resolve" ||
+  params.attempt >= params.maxReprompts ||
+  params.deadlineMs - Date.now() <= MIN_REPROMPT_REMAINING_MS ||
+  params.signal.aborted;
+
 const createRemoteAsk =
   (transport: HubRpcTransport, chatId: number, taskSignal: AbortSignal) =>
   async (question: string, options?: BotAskOptions): Promise<AskResult> => {
@@ -441,67 +666,44 @@ const createRemoteAsk =
       (options?.validate === undefined ? "resolve" : "reprompt");
     const maxReprompts = options?.maxReprompts ?? DEFAULT_MAX_REPROMPTS;
 
-    const executeStep = async (
-      attempt: number,
-      currentQuestion: string
-    ): Promise<AskResult> => {
-      const remainingMs = deadlineMs - Date.now();
-      if (remainingMs <= 0) {
-        return { ...createImmediateCancelledResult(), status: "timed_out" };
-      }
-
-      let rawResponse: Record<string, unknown>;
-      try {
-        rawResponse = await transport.json(
-          "POST",
-          "/v1/bot/flows/ask",
-          {
-            chatId,
-            question: currentQuestion,
-            buttons: options?.buttons,
-            timeoutMs: remainingMs,
-            ttlMs: options?.ttlMs,
-            allowUnreplied: options?.allowUnreplied,
-            editOnClose: options?.editOnClose,
-            source: options?.source,
-            silent: options?.silent,
-            correlationId: options?.correlationId,
-          },
-          signal
-        );
-      } catch (error) {
-        if (signal.aborted) {
-          return createImmediateCancelledResult();
-        }
-        throw error;
-      }
-
-      const result = parseAskResult(rawResponse.result);
-      if (result.status !== "answered") {
-        return result;
-      }
-
-      const { matched, validationMessage } = await evaluateRemoteAskResult(
-        result,
-        options
-      );
-      const shouldStop =
-        matched ||
-        onMismatch === "resolve" ||
-        attempt >= maxReprompts ||
-        deadlineMs - Date.now() <= MIN_REPROMPT_REMAINING_MS ||
-        signal.aborted;
-      if (shouldStop) {
-        return { ...result, matched };
-      }
-
-      const nextQuestion =
-        validationMessage ?? options?.repromptMessage ?? question;
-      return await executeStep(attempt + 1, nextQuestion);
-    };
-
     try {
-      return await executeStep(0, question);
+      let currentQuestion = question;
+      for (let attempt = 0; ; attempt += 1) {
+        // oxlint-disable-next-line no-await-in-loop -- intentional sequential prompt/reprompt cycle
+        const result = await runRemoteFlowAttempt({
+          transport,
+          chatId,
+          question: currentQuestion,
+          options,
+          deadlineMs,
+          signal,
+        });
+
+        if (result.status !== "answered") {
+          return result;
+        }
+
+        // oxlint-disable-next-line no-await-in-loop -- validate depends on the just-received sequential answer
+        const { matched, validationMessage } = await evaluateRemoteAskResult(
+          result,
+          options
+        );
+        if (
+          shouldStopRemoteAsk({
+            matched,
+            onMismatch,
+            attempt,
+            maxReprompts,
+            deadlineMs,
+            signal,
+          })
+        ) {
+          return { ...result, matched };
+        }
+
+        currentQuestion =
+          validationMessage ?? options?.repromptMessage ?? question;
+      }
     } finally {
       cleanup();
     }
@@ -1013,7 +1215,9 @@ const openRemoteStream = async (
   const reader = streamResponse.body.getReader();
   const decoder = new TextDecoder();
 
-  const waitForConnected = async (acc: string): Promise<string> => {
+  let initialBuffer = "";
+  while (!initialBuffer.includes(": connected")) {
+    // oxlint-disable-next-line no-await-in-loop -- intentional sequential SSE handshake chunk read
     const chunk = await reader.read();
     if (chunk.done) {
       throw createHubUnavailableError(
@@ -1021,14 +1225,9 @@ const openRemoteStream = async (
       );
     }
     const bytes = chunk.value instanceof Uint8Array ? chunk.value : undefined;
-    const next = acc + decoder.decode(bytes, { stream: true });
-    if (next.includes(": connected")) {
-      return next;
-    }
-    return await waitForConnected(next);
-  };
+    initialBuffer += decoder.decode(bytes, { stream: true });
+  }
 
-  const initialBuffer = await waitForConnected("");
   return { sessionId, reader, decoder, initialBuffer };
 };
 
@@ -1260,7 +1459,9 @@ export const connectRemoteBot = async (
     );
     handleFrames(initialFrames);
 
-    const step = async (buffer: string): Promise<void> => {
+    let buffer = initialRest;
+    while (true) {
+      // oxlint-disable-next-line no-await-in-loop -- intentional sequential SSE frame read loop to avoid async recursion heap growth
       const chunk = await opened.reader.read();
       if (chunk.done) {
         return;
@@ -1268,25 +1469,34 @@ export const connectRemoteBot = async (
       const next =
         buffer + opened.decoder.decode(chunk.value, { stream: true });
       const { frames, rest } = extractSseFrames(next);
+      buffer = rest;
       handleFrames(frames);
-      await step(rest);
-    };
-
-    await step(initialRest);
+    }
   };
 
-  if (options?.signal?.aborted === true) {
-    const reason: unknown = options.signal.reason;
-    throw reason instanceof Error
-      ? reason
-      : new Error("Remote bot connection aborted");
+  const onPreConnectAbort = (): void => {
+    disconnectAc.abort();
+  };
+  if (options?.signal !== undefined) {
+    if (options.signal.aborted) {
+      const reason: unknown = options.signal.reason;
+      throw reason instanceof Error
+        ? reason
+        : new Error("Remote bot connection aborted");
+    }
+    options.signal.addEventListener("abort", onPreConnectAbort, { once: true });
   }
 
-  const firstOpened = await openRemoteStream(
-    transport,
-    manifest,
-    disconnectAc.signal
-  );
+  let firstOpened: OpenedStream;
+  try {
+    firstOpened = await openRemoteStream(
+      transport,
+      manifest,
+      disconnectAc.signal
+    );
+  } finally {
+    options?.signal?.removeEventListener("abort", onPreConnectAbort);
+  }
   currentSessionId = firstOpened.sessionId;
   connected = true;
 
@@ -1317,11 +1527,10 @@ export const connectRemoteBot = async (
     let active: OpenedStream | null = initial;
     let delayMs = reconnectBaseDelayMs;
 
-    const cycle = async (): Promise<void> => {
-      if (disconnected || disconnectAc.signal.aborted) {
-        return;
-      }
+    // oxlint-disable-next-line no-unmodified-loop-condition -- disconnected is mutated by disconnect() asynchronously while sleeping/reading
+    while (!disconnected && !disconnectAc.signal.aborted) {
       if (active !== null) {
+        // oxlint-disable-next-line no-await-in-loop -- intentional sequential reconnect loop consuming one active stream at a time
         const shouldContinue = await consumeActiveStream(active);
         active = null;
         if (!shouldContinue) {
@@ -1330,6 +1539,7 @@ export const connectRemoteBot = async (
       }
 
       try {
+        // oxlint-disable-next-line no-await-in-loop -- intentional sequential reconnect backoff sleep
         await abortableSleep(delayMs, disconnectAc.signal);
       } catch {
         return;
@@ -1339,6 +1549,7 @@ export const connectRemoteBot = async (
       }
 
       try {
+        // oxlint-disable-next-line no-await-in-loop -- intentional sequential reconnect attempt
         const reopened = await openRemoteStream(
           transport,
           manifest,
@@ -1352,13 +1563,12 @@ export const connectRemoteBot = async (
       } catch (error) {
         const err = error instanceof Error ? error : new Error(String(error));
         options?.onError?.(err);
+        if (isNonRetryableReconnectError(error)) {
+          return;
+        }
         delayMs = Math.min(reconnectMaxDelayMs, delayMs * 2);
       }
-
-      await cycle();
-    };
-
-    await cycle();
+    }
   };
 
   const loopPromise = runReconnectLoop(firstOpened);

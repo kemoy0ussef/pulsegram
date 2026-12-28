@@ -45,6 +45,7 @@ import {
 import type {
   MessageAttachment,
   PromptRecord,
+  ReceiverRecord,
   ResolvedPulsegramConfig,
 } from "../core/types.js";
 import type { PulsegramRepositories } from "../db/repositories.js";
@@ -129,7 +130,8 @@ export interface UpdateRouter {
   ) => Promise<void>;
   readonly notifyRemovedByAdmin: (
     targetUserId: number,
-    removedByAdminId?: number
+    removedByAdminId?: number,
+    removedReceiver?: ReceiverRecord | null
   ) => Promise<void>;
   readonly setExtension: (nextExtension: BotExtension | undefined) => void;
   readonly getExtension: () => BotExtension | undefined;
@@ -616,7 +618,8 @@ export const createUpdateRouter = (
   const runRemovedByAdminStage = async (
     targetUserId: number,
     removedByAdminId: number | undefined,
-    sendDefault: () => Promise<void>
+    sendDefault: () => Promise<void>,
+    removedReceiver?: ReceiverRecord | null
   ): Promise<void> => {
     const hook = extension?.stages?.removedByAdmin;
     if (hook === undefined || ctxFactory === undefined) {
@@ -629,7 +632,8 @@ export const createUpdateRouter = (
       null,
       "admin",
       removedByAdminId,
-      controller.signal
+      controller.signal,
+      removedReceiver
     );
     await executeStageHook({
       extension,
@@ -643,15 +647,21 @@ export const createUpdateRouter = (
 
   const notifyRemovedByAdmin = async (
     targetUserId: number,
-    removedByAdminId?: number
+    removedByAdminId?: number,
+    removedReceiver?: ReceiverRecord | null
   ): Promise<void> => {
     tasks?.cancelChat(targetUserId);
     flows?.cancelChatWaiter(targetUserId);
+    await clearAwaitingNewPassword(targetUserId, {
+      updatedHtml: copy.messages.passwordCancelledHtml,
+    });
+    repos.clearRegistrationAttempt(targetUserId);
     const sendDefault = async (): Promise<void> => {
       try {
         await telegram.sendMessage({
           chatId: targetUserId,
           text: copy.messages.removedByAdminNoticeHtml,
+          isPreformattedHtml: true,
           parseMode: "HTML",
           replyMarkup: { remove_keyboard: true },
         });
@@ -662,7 +672,12 @@ export const createUpdateRouter = (
         });
       }
     };
-    await runRemovedByAdminStage(targetUserId, removedByAdminId, sendDefault);
+    await runRemovedByAdminStage(
+      targetUserId,
+      removedByAdminId,
+      sendDefault,
+      removedReceiver
+    );
   };
 
   const finalizeRegistration = async (
@@ -769,6 +784,7 @@ export const createUpdateRouter = (
             text: copy.messages.registrationLockoutHtml(
               formatArabicDuration(PASSWORD_LOCKOUT_MS)
             ),
+            isPreformattedHtml: true,
             parseMode: "HTML",
           });
         };
@@ -792,6 +808,7 @@ export const createUpdateRouter = (
         await telegram.sendMessage({
           chatId: msg.chat.id,
           text: copy.messages.registrationInvalidPasswordHtml,
+          isPreformattedHtml: true,
           parseMode: "HTML",
         });
       };
@@ -897,7 +914,7 @@ export const createUpdateRouter = (
         });
         return true;
       }
-      return state.isRegistered;
+      return false;
     }
 
     const activeCtxFactory = ctxFactory;
@@ -925,18 +942,29 @@ export const createUpdateRouter = (
     msg: TelegramMessage
   ): Promise<boolean> => {
     const rawText = msg.text ?? msg.caption ?? "";
-    if (flows !== undefined && (await flows.tryHandleMessage(msg, rawText))) {
-      return true;
+    if (START_COMMAND_PATTERN.test(rawText.trim())) {
+      if (msg.from !== undefined) {
+        flows?.cancelChatWaiter(msg.from.id);
+      }
+      return false;
     }
     if (await tryHandleCustomMenuButton(msg, rawText)) {
       return true;
     }
-    return await tryHandleCustomSlashCommand(
-      msg,
-      rawText,
-      { isRegistered: false, isAdmin: false },
-      { excludeStart: true }
-    );
+    if (
+      await tryHandleCustomSlashCommand(
+        msg,
+        rawText,
+        { isRegistered: false, isAdmin: false },
+        { excludeStart: true }
+      )
+    ) {
+      return true;
+    }
+    if (flows !== undefined && (await flows.tryHandleMessage(msg, rawText))) {
+      return true;
+    }
+    return false;
   };
 
   const sendPasswordPromptStage = async (
@@ -951,6 +979,7 @@ export const createUpdateRouter = (
       await telegram.sendMessage({
         chatId: msg.chat.id,
         text: copy.messages.registrationWelcomeHtml,
+        isPreformattedHtml: true,
         parseMode: "HTML",
         replyMarkup: unregKb,
       });
@@ -1114,6 +1143,7 @@ export const createUpdateRouter = (
     await telegram.sendMessage({
       chatId: msg.chat.id,
       text: copy.messages.registrationWelcomeHtml,
+      isPreformattedHtml: true,
       parseMode: "HTML",
     });
   };
@@ -1477,7 +1507,7 @@ export const createUpdateRouter = (
           tasks?.cancelChat(targetChatId);
           flows?.cancelChatWaiter(targetChatId);
         },
-        onLeaveStage: async (sendDefault) => {
+        onLeaveStage: async (sendDefault, removedReceiver) => {
           const hook = extension?.stages?.leave;
           if (hook === undefined || ctxFactory === undefined) {
             await sendDefault();
@@ -1492,7 +1522,8 @@ export const createUpdateRouter = (
                 callbackQuery.from,
                 "self",
                 undefined,
-                signal
+                signal,
+                removedReceiver
               );
               await executeStageHook({
                 extension: activeExtension,
@@ -1510,7 +1541,8 @@ export const createUpdateRouter = (
             callbackQuery.from,
             "self",
             undefined,
-            new AbortController().signal
+            new AbortController().signal,
+            removedReceiver
           );
           await executeStageHook({
             extension,
@@ -1521,11 +1553,16 @@ export const createUpdateRouter = (
             defaultReplyMarkup: { remove_keyboard: true },
           });
         },
-        onRemovedByAdminStage: async (targetUserId, sendDefault) => {
+        onRemovedByAdminStage: async (
+          targetUserId,
+          sendDefault,
+          removedReceiver
+        ) => {
           await runRemovedByAdminStage(
             targetUserId,
             callbackQuery.from.id,
-            sendDefault
+            sendDefault,
+            removedReceiver
           );
         },
         markPromptCancelledOnTelegram: async (prompt) => {
@@ -1659,6 +1696,7 @@ export const createUpdateRouter = (
         await telegram.sendMessage({
           chatId: msg.chat.id,
           text: copy.messages.passwordCancelledHtml,
+          isPreformattedHtml: true,
           parseMode: "HTML",
         });
       }
@@ -1675,6 +1713,7 @@ export const createUpdateRouter = (
       await telegram.sendMessage({
         chatId: msg.chat.id,
         text: copy.messages.passwordEmptyHtml,
+        isPreformattedHtml: true,
         parseMode: "HTML",
       });
       return true;
@@ -1686,6 +1725,7 @@ export const createUpdateRouter = (
     await telegram.sendMessage({
       chatId: msg.chat.id,
       text: copy.messages.passwordUpdatedMessageHtml,
+      isPreformattedHtml: true,
       parseMode: "HTML",
     });
     return true;
@@ -1883,7 +1923,10 @@ export const createUpdateRouter = (
               sendDefault,
             });
           },
-    onLeaveStage: async (sendDefault: () => Promise<void>) => {
+    onLeaveStage: async (
+      sendDefault: () => Promise<void>,
+      removedReceiver?: ReceiverRecord | null
+    ) => {
       const activeExt = extension;
       const activeCtxFactory = ctxFactory;
       const hook = activeExt?.stages?.leave;
@@ -1898,7 +1941,8 @@ export const createUpdateRouter = (
             msg.from ?? null,
             "self",
             undefined,
-            signal
+            signal,
+            removedReceiver
           );
           await executeStageHook({
             extension: activeExt,
@@ -1916,7 +1960,8 @@ export const createUpdateRouter = (
         msg.from ?? null,
         "self",
         undefined,
-        new AbortController().signal
+        new AbortController().signal,
+        removedReceiver
       );
       await executeStageHook({
         extension: activeExt,
@@ -1929,9 +1974,15 @@ export const createUpdateRouter = (
     },
     onRemovedByAdminStage: async (
       targetUserId: number,
-      sendDefault: () => Promise<void>
+      sendDefault: () => Promise<void>,
+      removedReceiver?: ReceiverRecord | null
     ) => {
-      await runRemovedByAdminStage(targetUserId, userId, sendDefault);
+      await runRemovedByAdminStage(
+        targetUserId,
+        userId,
+        sendDefault,
+        removedReceiver
+      );
     },
     markPromptCancelledOnTelegram: async (prompt: PromptRecord) => {
       await markPromptClosedOnTelegram(prompt, TG_PROMPT_FOOTERS.cancelled);
@@ -1956,11 +2007,11 @@ export const createUpdateRouter = (
     if (!isExplicitReplyToPendingPrompt) {
       return false;
     }
-    if (flows !== undefined && (await flows.tryHandleMessage(msg, text))) {
-      return true;
-    }
     if (isKnownOwnerCommand(text, extension)) {
       return false;
+    }
+    if (flows !== undefined && (await flows.tryHandleMessage(msg, text))) {
+      return true;
     }
     const attachments = extractAttachments(msg);
     const { answeredPrompt } = correlateMessageToPrompt(msg, text);

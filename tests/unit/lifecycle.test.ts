@@ -1,15 +1,22 @@
+import { existsSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { PulsegramError } from "../../src/core/errors.js";
 import { createLogger } from "../../src/core/logger.js";
 import {
+  getDaemonLockPath,
+  getDaemonPidPath,
   getHubHealthTimeoutMs,
   LOCAL_HUB_HEALTH_TIMEOUT_MS,
   probeHubHealth,
   probeHubHealthWithReason,
   REMOTE_HUB_HEALTH_TIMEOUT_MS,
+  stopDaemon,
 } from "../../src/hub/lifecycle.js";
 import { createClient } from "../../src/sdk/client.js";
+import { createTempWorkspace } from "../helpers/test-env.js";
 
 const originalFetch = globalThis.fetch;
 
@@ -237,8 +244,67 @@ describe("ensureHubReady remote vs local behavior", () => {
     expect(timeoutSpy).toHaveBeenCalledWith(LOCAL_HUB_HEALTH_TIMEOUT_MS);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [calledUrl] = fetchMock.mock.calls[0] ?? [];
+    expect(calledUrl).toBeDefined();
     expect(extractRequestUrl(calledUrl)).toBe(
       "http://127.0.0.1:47821/v1/health"
     );
+  });
+});
+
+describe("stopDaemon remote safety", () => {
+  it("never calls process.kill or removes local pid/lock files for a remote hubUrl", async () => {
+    const ws = createTempWorkspace("pulsegram-stop-remote-");
+    try {
+      const pidPath = getDaemonPidPath(ws.dir);
+      const lockPath = getDaemonLockPath(ws.dir);
+      writeFileSync(pidPath, `${String(process.pid)}\n`, "utf-8");
+      writeFileSync(
+        lockPath,
+        JSON.stringify({
+          pid: process.pid,
+          startedAt: Date.now(),
+          host: "127.0.0.1",
+          port: 47_821,
+        }),
+        "utf-8"
+      );
+
+      globalThis.fetch = vi
+        .fn<typeof fetch>()
+        .mockImplementation(async (input) => {
+          const url = extractRequestUrl(input) ?? "";
+          if (url.endsWith("/v1/health")) {
+            return await Promise.resolve(
+              Response.json(
+                {
+                  ok: true,
+                  version: "0.2.2",
+                  uptimeMs: 1000,
+                  pid: process.pid,
+                },
+                { status: 200 }
+              )
+            );
+          }
+          throw new Error("shutdown unreachable");
+        });
+
+      const killSpy = vi.spyOn(process, "kill");
+      const stopped = await stopDaemon(
+        {
+          dataDir: path.join(ws.dir),
+          hubUrl: "https://remote-hub.example.com",
+          hubSecret: "secret-123",
+        },
+        150
+      );
+
+      expect(stopped).toBe(false);
+      expect(killSpy).not.toHaveBeenCalled();
+      expect(existsSync(pidPath)).toBe(true);
+      expect(existsSync(lockPath)).toBe(true);
+    } finally {
+      ws.cleanup();
+    }
   });
 });

@@ -56,6 +56,7 @@ import {
   TelegramClient,
 } from "../telegram/client.js";
 import type { TelegramUploadInput } from "../telegram/client.js";
+import { abortableSleep } from "../telegram/retry.js";
 import { tryDispatchBotRoutes } from "./bot-routes.js";
 import { syncDefaultBotCommands } from "./commands.js";
 import { createHubEventBus } from "./events.js";
@@ -420,10 +421,12 @@ interface HubRuntime {
   readonly poller: TelegramPoller;
   readonly sweeper: PromptSweeper;
   readonly logger: Logger;
-  readonly copy: ResolvedBotCopy;
   readonly sseHeartbeatMs: number;
   readonly triggerShutdown: () => void;
 }
+
+const getActiveCopy = (rt: HubRuntime): ResolvedBotCopy =>
+  resolveBotCopy(rt.router.getExtension());
 
 const buildStatusSnapshot = (rt: HubRuntime): HubStatusSnapshot => {
   const pollerState = rt.poller.getState();
@@ -466,7 +469,7 @@ const checkMuteOrDedupe = (
   }
 
   if (params.dedupeKey !== undefined && (params.cooldownMs ?? 0) > 0) {
-    const dedupe = rt.repos.checkAndRecordDedupe(
+    const dedupe = rt.repos.checkDedupe(
       chatId,
       params.dedupeKey,
       params.cooldownMs ?? 0
@@ -586,6 +589,8 @@ const deliverTextMessage = async (
     body.fields !== undefined ||
     previousSuppressed > 0;
 
+  const activeCopy = getActiveCopy(rt);
+
   if (hasAlertFormatting) {
     const alertInput = {
       text: body.text,
@@ -605,7 +610,7 @@ const deliverTextMessage = async (
           filename: body.oversizeFilename ?? "message.txt",
           mimeType: "text/plain; charset=utf-8",
         },
-        caption: rt.copy.oversizeDocumentCaption,
+        caption: activeCopy.oversizeDocumentCaption,
         parseMode: null,
         disableNotification: body.silent,
         replyToMessageId: body.replyToMessageId,
@@ -636,9 +641,21 @@ const deliverTextMessage = async (
     replyMarkup,
     oversizeMode: body.oversizeMode,
     oversizeFilename: body.oversizeFilename,
+    oversizeCaption: activeCopy.oversizeDocumentCaption,
   });
 
   return sentMessages.at(-1)?.message_id ?? null;
+};
+
+const recordDedupeIfConfigured = (
+  rt: HubRuntime,
+  chatId: number,
+  dedupeKey: string | undefined,
+  cooldownMs: number | undefined
+): void => {
+  if (dedupeKey !== undefined && (cooldownMs ?? 0) > 0) {
+    rt.repos.recordDedupeDelivered(chatId, dedupeKey, cooldownMs ?? 0);
+  }
 };
 
 const sendTextToSingleReceiver = async (
@@ -681,6 +698,8 @@ const sendTextToSingleReceiver = async (
     }
     throw error;
   }
+
+  recordDedupeIfConfigured(rt, chatId, body.dedupeKey, body.cooldownMs);
 
   if (createdPrompt !== null && tgMessageId !== null) {
     rt.repos.setPromptTelegramMessageId(createdPrompt.id, tgMessageId);
@@ -926,7 +945,9 @@ const sendFileToSingleReceiver = async (
     rt,
     chatId,
     {
-      text: fileParams.caption ?? rt.copy.messages.historyMediaPlaceholder,
+      text:
+        fileParams.caption ??
+        getActiveCopy(rt).messages.historyMediaPlaceholder,
       source: fileParams.source,
       buttons: fileParams.buttons,
       inlineButtons: fileParams.inlineButtons,
@@ -942,6 +963,13 @@ const sendFileToSingleReceiver = async (
     fileParams,
     createdPrompt,
     replyMarkup
+  );
+
+  recordDedupeIfConfigured(
+    rt,
+    chatId,
+    fileParams.dedupeKey,
+    fileParams.cooldownMs
   );
 
   if (createdPrompt !== null) {
@@ -1235,6 +1263,7 @@ const handleSseEventsRoute = (
     "content-type": "text/event-stream; charset=utf-8",
     "cache-control": "no-cache",
     connection: "keep-alive",
+    "x-accel-buffering": "no",
   });
   res.write(": connected\n\n");
 
@@ -1559,7 +1588,11 @@ const routeReceiversResource = async (
     );
     if (removal.removed) {
       rt.events.emit("receiver.removed", { userId: receiver.userId });
-      await rt.router.notifyRemovedByAdmin(receiver.userId);
+      await rt.router.notifyRemovedByAdmin(
+        receiver.userId,
+        undefined,
+        receiver
+      );
     }
     sendJson(res, 200, { removed: removal.removed, receiver });
     return true;
@@ -1740,7 +1773,8 @@ const createInProcessMessageHandle = (
       chatId: item.chatId,
       messageId: item.telegramMessageId,
       text,
-      parseMode: editOpts?.parseMode ?? "HTML",
+      parseMode:
+        editOpts?.parseMode === undefined ? "HTML" : editOpts.parseMode,
       replyMarkup,
     });
     rt.repos.updateMessageText(item.chatId, item.telegramMessageId, text);
@@ -1882,7 +1916,11 @@ const createInProcessHubHelpers = (
     );
     if (res.removed) {
       rt.events.emit("receiver.removed", { userId: receiver.userId });
-      await rt.router.notifyRemovedByAdmin(receiver.userId);
+      await rt.router.notifyRemovedByAdmin(
+        receiver.userId,
+        undefined,
+        receiver
+      );
     }
     return { removed: res.removed, receiver };
   },
@@ -1941,6 +1979,13 @@ const maybeWarnMissingRegistrationPassword = (
     );
   }
 };
+
+const REMOTE_EXTENSION_STREAM_PATH_REGEX =
+  /^\/v1\/bot\/extension\/[^/]+\/stream$/u;
+
+const isSseRequestPath = (pathname: string): boolean =>
+  pathname === "/v1/events" ||
+  REMOTE_EXTENSION_STREAM_PATH_REGEX.test(pathname);
 
 export const startHubDaemon = async (
   options: HubDaemonOptions
@@ -2097,7 +2142,6 @@ export const startHubDaemon = async (
     poller,
     sweeper,
     logger,
-    copy,
     sseHeartbeatMs: options.sseHeartbeatMs ?? 15_000,
     triggerShutdown: () => {
       void runShutdownSafe();
@@ -2105,6 +2149,8 @@ export const startHubDaemon = async (
   };
 
   const baseOrigin = `http://${formatHostForUrl(config.hubHost)}`;
+  const inFlightRequests = new Set<Promise<void>>();
+
   const server = createServer((req, res) => {
     let url: URL;
     try {
@@ -2129,7 +2175,13 @@ export const startHubDaemon = async (
       return;
     }
 
-    void handleRequestSafe(req, res, url);
+    const requestPromise = handleRequestSafe(req, res, url);
+    if (!isSseRequestPath(url.pathname)) {
+      inFlightRequests.add(requestPromise);
+      void requestPromise.finally(() => {
+        inFlightRequests.delete(requestPromise);
+      });
+    }
   });
 
   const close = async (): Promise<void> => {
@@ -2145,9 +2197,21 @@ export const startHubDaemon = async (
         await tasks.drainAll();
         events.clear();
         if (server.listening) {
-          server.closeAllConnections();
+          const serverClosed = once(server, "close");
           server.close();
-          await once(server, "close");
+          if (inFlightRequests.size > 0) {
+            const drainAc = new AbortController();
+            try {
+              await Promise.race([
+                Promise.allSettled(inFlightRequests),
+                abortableSleep(3000, drainAc.signal),
+              ]);
+            } finally {
+              drainAc.abort();
+            }
+          }
+          server.closeAllConnections();
+          await serverClosed;
         }
         database.close();
         removeDaemonPid(config.dataDir);

@@ -310,7 +310,11 @@ export const acquireDaemonLock = async (
     return false;
   }
 
-  releaseDaemonLock(dataDir);
+  if (existing === null) {
+    releaseDaemonLock(dataDir);
+  } else {
+    releaseDaemonLock(dataDir, existing.pid);
+  }
   return tryCreateLockExclusive(lockPath, info);
 };
 
@@ -423,6 +427,9 @@ export const ensureDaemonRunning = async (
       if (config.hubSecret !== undefined && config.hubSecret.length > 0) {
         forwardedEnv.PULSEGRAM_HUB_SECRET = config.hubSecret;
       }
+      if (config.adminUserId !== undefined) {
+        forwardedEnv.PULSEGRAM_ADMIN_USER_ID = String(config.adminUserId);
+      }
       const spawnArgs = [
         options.cliEntryPath,
         "daemon",
@@ -479,11 +486,14 @@ export const stopDaemon = async (
   config: Pick<ResolvedPulsegramConfig, "dataDir" | "hubUrl" | "hubSecret">,
   timeoutMs = 5000
 ): Promise<boolean> => {
+  const local = isLocalUrl(config.hubUrl);
   const probeTimeoutMs = getHubHealthTimeoutMs(config.hubUrl);
   const health = await probeHubHealth(config.hubUrl, probeTimeoutMs);
   if (health === null) {
-    removeDaemonPid(config.dataDir);
-    releaseDaemonLock(config.dataDir);
+    if (local) {
+      removeDaemonPid(config.dataDir);
+      releaseDaemonLock(config.dataDir);
+    }
     return false;
   }
 
@@ -499,23 +509,29 @@ export const stopDaemon = async (
       signal: AbortSignal.timeout(2000),
     });
   } catch {
-    // Fall through to health check & verified PID fallback
+    // Fall through to health check & local-only verified PID fallback
   }
 
   const deadline = Date.now() + timeoutMs;
-  const waitStop = async (): Promise<boolean> => {
+  let stoppedGracefully = false;
+  while (true) {
+    // oxlint-disable-next-line no-await-in-loop -- intentional sequential shutdown poll
     const check = await probeHubHealth(config.hubUrl, probeTimeoutMs);
     if (check === null) {
-      return true;
+      stoppedGracefully = true;
+      break;
     }
     if (Date.now() >= deadline) {
-      return false;
+      break;
     }
+    // oxlint-disable-next-line no-await-in-loop -- intentional sequential shutdown poll backoff
     await abortableSleep(100);
-    return await waitStop();
-  };
+  }
 
-  const stoppedGracefully = await waitStop();
+  if (!local) {
+    return stoppedGracefully;
+  }
+
   if (!stoppedGracefully && isProcessAlive(health.pid)) {
     try {
       process.kill(health.pid, "SIGTERM");
@@ -523,14 +539,10 @@ export const stopDaemon = async (
       // Ignore if already exited
     }
     const termDeadline = Date.now() + 2000;
-    const waitTerm = async (): Promise<void> => {
-      if (!isProcessAlive(health.pid) || Date.now() >= termDeadline) {
-        return;
-      }
+    while (isProcessAlive(health.pid) && Date.now() < termDeadline) {
+      // oxlint-disable-next-line no-await-in-loop -- intentional sequential SIGTERM exit wait
       await abortableSleep(50);
-      await waitTerm();
-    };
-    await waitTerm();
+    }
   }
 
   removeDaemonPid(config.dataDir);

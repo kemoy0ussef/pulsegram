@@ -511,4 +511,77 @@ describe("SQLite repositories", () => {
     // Unrelated chat's prompt (even past expiresAt) remains untouched
     expect(repos.getPromptById(p2.id)?.status).toBe("pending");
   });
+
+  it("checkDedupe does not poison cooldown until recordDedupeDelivered is called", () => {
+    const { repos } = openTestDb();
+    const chatId = 303;
+    const key = "disk-alert";
+    const cooldownMs = 60_000;
+    const t0 = 1_000_000;
+
+    // First check (no prior delivery) does not record last_sent_at
+    const c1 = repos.checkDedupe(chatId, key, cooldownMs, t0);
+    expect(c1).toEqual({
+      suppressed: false,
+      suppressedCount: 0,
+      previousSuppressedCount: 0,
+    });
+
+    // Second check right after (simulating failed delivery) is STILL not suppressed
+    const c2 = repos.checkDedupe(chatId, key, cooldownMs, t0 + 100);
+    expect(c2).toEqual({
+      suppressed: false,
+      suppressedCount: 0,
+      previousSuppressedCount: 0,
+    });
+
+    // Once delivery succeeds and is recorded, subsequent checks within cooldown are suppressed
+    repos.recordDedupeDelivered(chatId, key, cooldownMs, t0 + 100);
+    const c3 = repos.checkDedupe(chatId, key, cooldownMs, t0 + 500);
+    expect(c3).toEqual({
+      suppressed: true,
+      suppressedCount: 1,
+      previousSuppressedCount: 0,
+    });
+
+    // After cooldown expires, checkDedupe returns previousSuppressedCount without resetting it
+    const c4 = repos.checkDedupe(
+      chatId,
+      key,
+      cooldownMs,
+      t0 + cooldownMs + 200
+    );
+    expect(c4).toEqual({
+      suppressed: false,
+      suppressedCount: 0,
+      previousSuppressedCount: 1,
+    });
+
+    // If that post-cooldown delivery ALSO fails, a retry still sees previousSuppressedCount = 1
+    const c5 = repos.checkDedupe(
+      chatId,
+      key,
+      cooldownMs,
+      t0 + cooldownMs + 300
+    );
+    expect(c5).toEqual({
+      suppressed: false,
+      suppressedCount: 0,
+      previousSuppressedCount: 1,
+    });
+
+    // Recording delivery resets suppressed_count to 0 and starts a fresh cooldown
+    repos.recordDedupeDelivered(chatId, key, cooldownMs, t0 + cooldownMs + 300);
+    const c6 = repos.checkDedupe(
+      chatId,
+      key,
+      cooldownMs,
+      t0 + cooldownMs + 400
+    );
+    expect(c6).toEqual({
+      suppressed: true,
+      suppressedCount: 1,
+      previousSuppressedCount: 0,
+    });
+  });
 });

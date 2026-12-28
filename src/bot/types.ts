@@ -12,7 +12,6 @@ import type {
   MessageHandle,
   RemoveReceiverResponse,
   SdkFileInput,
-  SendFileOptions,
   SendOptions,
 } from "../sdk/types.js";
 import type {
@@ -110,6 +109,7 @@ export interface BotAskOptions extends Omit<AskOptions, "to"> {
     | ((answer: AskResult) => true | string | Promise<true | string>)
     | undefined;
   readonly signal?: AbortSignal | undefined;
+  readonly sensitive?: boolean | undefined;
 }
 
 export interface BotVisibilityContext {
@@ -128,6 +128,14 @@ export type MenuButtonVisibility =
   | "unregistered"
   | ((ctx: BotVisibilityContext) => boolean | Promise<boolean>);
 
+export interface BotReplyFileOptions {
+  readonly kind?: "photo" | "document" | undefined;
+  readonly caption?: string | undefined;
+  readonly silent?: boolean | undefined;
+  readonly replyToMessageId?: number | undefined;
+  readonly inlineButtons?: readonly (readonly InlineButtonSpec[])[] | undefined;
+}
+
 export interface BotContext {
   readonly chatId: number;
   readonly user: TelegramUser | null;
@@ -145,7 +153,7 @@ export interface BotContext {
   ) => Promise<number | null>;
   readonly replyFile: (
     file: SdkFileInput,
-    options?: Omit<SendFileOptions, "to">
+    options?: BotReplyFileOptions
   ) => Promise<number | null>;
   readonly editMessage: (
     telegramMessageId: number,
@@ -295,62 +303,56 @@ export interface BotCopyOverrides {
   readonly inputFieldPlaceholder?: string | undefined;
   readonly oversizeDocumentCaption?: string | undefined;
   readonly buttons?:
-    | Partial<
-        Readonly<{
-          readonly refresh: string;
-          readonly cancelAll: string;
-          readonly unmuteNow: string;
-          readonly confirmLeave: string;
-          readonly confirmRemove: string;
-          readonly cancel: string;
-        }>
-      >
+    | Readonly<{
+        readonly refresh?: string | undefined;
+        readonly cancelAll?: string | undefined;
+        readonly unmuteNow?: string | undefined;
+        readonly confirmLeave?: string | undefined;
+        readonly confirmRemove?: string | undefined;
+        readonly cancel?: string | undefined;
+      }>
     | undefined;
   readonly toasts?:
-    | Partial<
-        Readonly<{
-          readonly adminOnly: string;
-          readonly subscribersRefreshed: string;
-          readonly subscriberNotFound: string;
-          readonly subscriberAlreadyRemoved: string;
-          readonly promptAlreadyClosed: string;
-          readonly cancelled: string;
-          readonly statusRefreshed: string;
-          readonly pendingRefreshed: string;
-          readonly invalidDuration: string;
-          readonly unmuted: string;
-          readonly unregistered: string;
-          readonly unrecognizedButton: string;
-          readonly promptInactive: string;
-        }>
-      >
+    | Readonly<{
+        readonly adminOnly?: string | undefined;
+        readonly subscribersRefreshed?: string | undefined;
+        readonly subscriberNotFound?: string | undefined;
+        readonly subscriberAlreadyRemoved?: string | undefined;
+        readonly promptAlreadyClosed?: string | undefined;
+        readonly cancelled?: string | undefined;
+        readonly statusRefreshed?: string | undefined;
+        readonly pendingRefreshed?: string | undefined;
+        readonly invalidDuration?: string | undefined;
+        readonly unmuted?: string | undefined;
+        readonly unregistered?: string | undefined;
+        readonly unrecognizedButton?: string | undefined;
+        readonly promptInactive?: string | undefined;
+      }>
     | undefined;
   readonly messages?:
-    | Partial<
-        Readonly<{
-          readonly helpHtml: string;
-          readonly pendingEmptyHtml: string;
-          readonly mutePromptLine: string;
-          readonly unmutedHtml: string;
-          readonly historyEmptyHtml: string;
-          readonly leaveConfirmHtml: string;
-          readonly leaveCancelledHtml: string;
-          readonly leaveDoneCommandHtml: string;
-          readonly leaveDoneCallbackEditHtml: string;
-          readonly leaveDoneCallbackFollowUpHtml: string;
-          readonly adminOnlyHtml: string;
-          readonly subscribersEmptyHtml: string;
-          readonly removedByAdminNoticeHtml: string;
-          readonly passwordPromptHtml: string;
-          readonly passwordUpdatedEditHtml: string;
-          readonly passwordUpdatedMessageHtml: string;
-          readonly passwordCancelledHtml: string;
-          readonly passwordExpiredHtml: string;
-          readonly passwordEmptyHtml: string;
-          readonly registrationWelcomeHtml: string;
-          readonly registrationInvalidPasswordHtml: string;
-        }>
-      >
+    | Readonly<{
+        readonly helpHtml?: string | undefined;
+        readonly pendingEmptyHtml?: string | undefined;
+        readonly mutePromptLine?: string | undefined;
+        readonly unmutedHtml?: string | undefined;
+        readonly historyEmptyHtml?: string | undefined;
+        readonly leaveConfirmHtml?: string | undefined;
+        readonly leaveCancelledHtml?: string | undefined;
+        readonly leaveDoneCommandHtml?: string | undefined;
+        readonly leaveDoneCallbackEditHtml?: string | undefined;
+        readonly leaveDoneCallbackFollowUpHtml?: string | undefined;
+        readonly adminOnlyHtml?: string | undefined;
+        readonly subscribersEmptyHtml?: string | undefined;
+        readonly removedByAdminNoticeHtml?: string | undefined;
+        readonly passwordPromptHtml?: string | undefined;
+        readonly passwordUpdatedEditHtml?: string | undefined;
+        readonly passwordUpdatedMessageHtml?: string | undefined;
+        readonly passwordCancelledHtml?: string | undefined;
+        readonly passwordExpiredHtml?: string | undefined;
+        readonly passwordEmptyHtml?: string | undefined;
+        readonly registrationWelcomeHtml?: string | undefined;
+        readonly registrationInvalidPasswordHtml?: string | undefined;
+      }>
     | undefined;
 }
 

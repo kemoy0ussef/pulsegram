@@ -24,6 +24,15 @@ import type { BotAskOptions } from "./types.js";
 const DEFAULT_ASK_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_REPROMPTS = 2;
 const MIN_REPROMPT_REMAINING_MS = 500;
+const MAX_CANCELLED_PROMPT_IDS = 128;
+const MAX_SENSITIVE_ANSWERS = 128;
+const REDACTED_ANSWER_TEXT = "[redacted]";
+export const MAX_FLOW_WAIT_CHUNK_MS = 250_000;
+
+interface SensitiveAnswerEntry {
+  readonly answerText: string;
+  readonly answerValue: string;
+}
 
 interface ActiveFlowWaiter {
   readonly chatId: number;
@@ -31,9 +40,30 @@ interface ActiveFlowWaiter {
   readonly shortId: string;
   readonly telegramMessageId: number | null;
   readonly allowUnreplied: boolean;
+  readonly sensitive: boolean;
+  readonly cancelSignal: AbortSignal;
   readonly resolve: (prompt: PromptRecord) => void;
   readonly cancel: () => void;
+  readonly cleanup: () => void;
 }
+
+export interface StartFlowAttemptInput {
+  readonly chatId: number;
+  readonly question: string;
+  readonly buttons?: readonly ButtonInput[] | undefined;
+  readonly ttlMs?: number | undefined;
+  readonly allowUnreplied?: boolean | undefined;
+  readonly editOnClose?: boolean | undefined;
+  readonly source?: string | undefined;
+  readonly silent?: boolean | undefined;
+  readonly correlationId?: string | undefined;
+  readonly sensitive?: boolean | undefined;
+}
+
+export type FlowWaitAttemptOutcome =
+  | { readonly kind: "settled"; readonly prompt: PromptRecord }
+  | { readonly kind: "chunk_timeout" }
+  | { readonly kind: "aborted" };
 
 export interface BotFlowManagerOptions {
   readonly repos: PulsegramRepositories;
@@ -54,6 +84,18 @@ export interface BotFlowManager {
     question: string,
     options?: BotAskOptions,
     taskSignal?: AbortSignal
+  ) => Promise<AskResult>;
+  readonly startAttempt: (
+    input: StartFlowAttemptInput
+  ) => Promise<PromptRecord>;
+  readonly waitAttempt: (
+    promptId: string,
+    chunkTimeoutMs?: number,
+    signal?: AbortSignal
+  ) => Promise<FlowWaitAttemptOutcome>;
+  readonly finalizeAttempt: (
+    promptId: string,
+    reason: "cancelled" | "timed_out"
   ) => Promise<AskResult>;
   readonly tryHandleCallback: (
     callbackQuery: TelegramCallbackQuery
@@ -139,6 +181,19 @@ const combineAbortSignals = (
   };
 };
 
+const toFinalAskResult = (
+  record: PromptRecord,
+  fallbackStatus: "cancelled" | "timed_out"
+): AskResult => {
+  if (record.status === "answered") {
+    return toAskResult(record, true);
+  }
+  if (record.status === "pending") {
+    return toAskResult({ ...record, status: fallbackStatus }, false);
+  }
+  return toAskResult(record, false);
+};
+
 export const createFlowManager = (
   deps: BotFlowManagerOptions
 ): BotFlowManager => {
@@ -149,6 +204,114 @@ export const createFlowManager = (
     currentCopy = nextCopy;
   };
   const waitersByChat = new Map<number, ActiveFlowWaiter>();
+  const cancelledPromptIds = new Set<string>();
+  const sensitiveAnswers = new Map<string, SensitiveAnswerEntry>();
+
+  const storeSensitiveAnswer = (promptId: string, text: string): void => {
+    if (sensitiveAnswers.has(promptId)) {
+      sensitiveAnswers.delete(promptId);
+    } else if (sensitiveAnswers.size >= MAX_SENSITIVE_ANSWERS) {
+      const oldest = sensitiveAnswers.keys().next().value;
+      if (oldest !== undefined) {
+        sensitiveAnswers.delete(oldest);
+      }
+    }
+    sensitiveAnswers.set(promptId, { answerText: text, answerValue: text });
+  };
+
+  const hydrateSensitivePrompt = (prompt: PromptRecord): PromptRecord => {
+    const secret = sensitiveAnswers.get(prompt.id);
+    if (secret === undefined) {
+      return prompt;
+    }
+    sensitiveAnswers.delete(prompt.id);
+    if (prompt.status !== "answered") {
+      return prompt;
+    }
+    return {
+      ...prompt,
+      answerText: secret.answerText,
+      answerValue: secret.answerValue,
+    };
+  };
+
+  const markPromptCancelled = (promptId: string): void => {
+    if (cancelledPromptIds.size >= MAX_CANCELLED_PROMPT_IDS) {
+      const oldest = cancelledPromptIds.values().next().value;
+      if (oldest !== undefined) {
+        cancelledPromptIds.delete(oldest);
+      }
+    }
+    cancelledPromptIds.add(promptId);
+  };
+
+  const registerChatWaiter = (
+    chatId: number,
+    prompt: PromptRecord,
+    options?: {
+      readonly sensitive?: boolean | undefined;
+      readonly onResolve?: ((answered: PromptRecord) => void) | undefined;
+      readonly onCancel?: (() => void) | undefined;
+    }
+  ): ActiveFlowWaiter => {
+    let cleaned = false;
+    const cancelController = new AbortController();
+    const unsubscribe = events.on("prompt.updated", (updated) => {
+      if (updated.id === prompt.id && updated.status !== "pending") {
+        cancelledPromptIds.delete(updated.id);
+        cleanup();
+      }
+    });
+
+    const cleanup = (): void => {
+      if (cleaned) {
+        return;
+      }
+      cleaned = true;
+      unsubscribe();
+      const currentWaiter = waitersByChat.get(chatId);
+      if (currentWaiter?.promptId === prompt.id) {
+        waitersByChat.delete(chatId);
+      }
+    };
+
+    const waiter: ActiveFlowWaiter = {
+      chatId,
+      promptId: prompt.id,
+      shortId: prompt.shortId,
+      telegramMessageId: prompt.telegramMessageId,
+      allowUnreplied: prompt.allowUnreplied,
+      sensitive: options?.sensitive === true,
+      cancelSignal: cancelController.signal,
+      resolve: (answered) => {
+        cancelledPromptIds.delete(prompt.id);
+        cleanup();
+        options?.onResolve?.(answered);
+      },
+      cancel: () => {
+        markPromptCancelled(prompt.id);
+        sensitiveAnswers.delete(prompt.id);
+        cancelController.abort();
+        cleanup();
+        options?.onCancel?.();
+      },
+      cleanup,
+    };
+
+    const previousWaiter = waitersByChat.get(chatId);
+    if (previousWaiter !== undefined) {
+      previousWaiter.cancel();
+    }
+    waitersByChat.set(chatId, waiter);
+
+    const latest = repos.getPromptById(prompt.id);
+    if (latest !== null && latest.status !== "pending") {
+      cancelledPromptIds.delete(prompt.id);
+      cleanup();
+    }
+
+    return waiter;
+  };
 
   const safeMarkClosed = async (
     prompt: PromptRecord,
@@ -197,7 +360,8 @@ export const createFlowManager = (
     chatId: number,
     prompt: PromptRecord,
     remainingMs: number,
-    signal: AbortSignal
+    signal: AbortSignal,
+    sensitive = false
   ): Promise<
     | { readonly kind: "settled"; readonly prompt: PromptRecord }
     | { readonly kind: "timed_out" }
@@ -253,25 +417,22 @@ export const createFlowManager = (
       }
     });
 
-    const waiter: ActiveFlowWaiter = {
-      chatId,
-      promptId: prompt.id,
-      shortId: prompt.shortId,
-      telegramMessageId: prompt.telegramMessageId,
-      allowUnreplied: prompt.allowUnreplied,
-      resolve: (answered) => {
+    const waiter = registerChatWaiter(chatId, prompt, {
+      sensitive,
+      onResolve: (answered) => {
         finish({ kind: "settled", prompt: answered });
       },
-      cancel: () => {
+      onCancel: () => {
         finish({ kind: "cancelled" });
       },
-    };
+    });
 
-    const previousWaiter = waitersByChat.get(chatId);
-    if (previousWaiter !== undefined) {
-      previousWaiter.cancel();
+    const existing = repos.getPromptById(prompt.id);
+    if (existing !== null && existing.status !== "pending") {
+      waiter.cleanup();
+      finish({ kind: "settled", prompt: existing });
+      return outcome;
     }
-    waitersByChat.set(chatId, waiter);
 
     signal.addEventListener("abort", onAbort, { once: true });
 
@@ -285,6 +446,190 @@ export const createFlowManager = (
 
     await once(target, "done");
     return outcome;
+  };
+
+  const startAttempt = async (
+    input: StartFlowAttemptInput
+  ): Promise<PromptRecord> => {
+    const normalizedButtons = normalizeButtons(input.buttons);
+    const allowUnreplied = input.allowUnreplied ?? true;
+    const editOnClose = input.editOnClose ?? true;
+    const ttlMs = input.ttlMs ?? DEFAULT_ASK_TIMEOUT_MS;
+
+    const prompt = repos.createPrompt({
+      chatId: input.chatId,
+      text: input.question,
+      source: input.source ?? null,
+      options: normalizedButtons ?? null,
+      allowUnreplied,
+      correlationId: input.correlationId ?? null,
+      expiresAt: Date.now() + ttlMs,
+      editOnClose,
+    });
+
+    const replyMarkup =
+      normalizedButtons !== undefined && normalizedButtons.length > 0
+        ? buildInlineKeyboard(prompt.shortId, normalizedButtons)
+        : undefined;
+
+    let tgMessageId: number | null;
+    try {
+      const sent = await telegram.sendMessage({
+        chatId: input.chatId,
+        text: input.question,
+        parseMode: "HTML",
+        disableNotification: input.silent,
+        replyMarkup,
+      });
+      tgMessageId = sent.at(-1)?.message_id ?? null;
+    } catch (error) {
+      repos.deletePrompt(prompt.id);
+      throw error;
+    }
+
+    if (tgMessageId !== null) {
+      repos.setPromptTelegramMessageId(prompt.id, tgMessageId);
+    }
+    const activePrompt: PromptRecord = {
+      ...prompt,
+      telegramMessageId: tgMessageId,
+    };
+
+    registerChatWaiter(input.chatId, activePrompt, {
+      sensitive: input.sensitive === true,
+    });
+    return activePrompt;
+  };
+
+  const waitAttempt = async (
+    promptId: string,
+    chunkTimeoutMs: number = MAX_FLOW_WAIT_CHUNK_MS,
+    signal?: AbortSignal
+  ): Promise<FlowWaitAttemptOutcome> => {
+    if (cancelledPromptIds.has(promptId)) {
+      return { kind: "aborted" };
+    }
+    const initial = repos.getPromptById(promptId);
+    if (initial === null) {
+      return { kind: "aborted" };
+    }
+    if (initial.status !== "pending") {
+      cancelledPromptIds.delete(initial.id);
+      const currentWaiter = waitersByChat.get(initial.chatId);
+      if (currentWaiter?.promptId === initial.id) {
+        currentWaiter.cleanup();
+      }
+      return { kind: "settled", prompt: hydrateSensitivePrompt(initial) };
+    }
+
+    const activeWaiter = waitersByChat.get(initial.chatId);
+    const waiterCancelSignal =
+      activeWaiter?.promptId === promptId
+        ? activeWaiter.cancelSignal
+        : undefined;
+    const combined = combineAbortSignals(signal, waiterCancelSignal);
+    if (combined.signal.aborted) {
+      combined.cleanup();
+      return { kind: "aborted" };
+    }
+
+    const cappedMs = Math.min(
+      MAX_FLOW_WAIT_CHUNK_MS,
+      Math.max(1, chunkTimeoutMs)
+    );
+    const target = new EventTarget();
+    let finished = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let outcome: FlowWaitAttemptOutcome = { kind: "chunk_timeout" };
+
+    const finish = (nextOutcome: FlowWaitAttemptOutcome): void => {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      outcome =
+        nextOutcome.kind === "settled"
+          ? {
+              kind: "settled",
+              prompt: hydrateSensitivePrompt(nextOutcome.prompt),
+            }
+          : nextOutcome;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      unsubscribe();
+      combined.signal.removeEventListener("abort", onAbort);
+      combined.cleanup();
+      target.dispatchEvent(new Event("done"));
+    };
+
+    const onAbort = (): void => {
+      finish({ kind: "aborted" });
+    };
+
+    const unsubscribe = events.on("prompt.updated", (updated) => {
+      if (updated.id === promptId && updated.status !== "pending") {
+        cancelledPromptIds.delete(updated.id);
+        finish({ kind: "settled", prompt: updated });
+      }
+    });
+
+    if (cancelledPromptIds.has(promptId)) {
+      finish({ kind: "aborted" });
+      return outcome;
+    }
+
+    const latest = repos.getPromptById(promptId);
+    if (latest === null) {
+      finish({ kind: "aborted" });
+      return outcome;
+    }
+    if (latest.status !== "pending") {
+      cancelledPromptIds.delete(latest.id);
+      finish({ kind: "settled", prompt: latest });
+      return outcome;
+    }
+
+    combined.signal.addEventListener("abort", onAbort, { once: true });
+
+    timer = setTimeout(() => {
+      finish({ kind: "chunk_timeout" });
+    }, cappedMs);
+    timer.unref();
+
+    await once(target, "done");
+    return outcome;
+  };
+
+  const finalizeAttempt = async (
+    promptId: string,
+    reason: "cancelled" | "timed_out"
+  ): Promise<AskResult> => {
+    cancelledPromptIds.delete(promptId);
+    const prompt = repos.getPromptById(promptId);
+    if (prompt === null) {
+      sensitiveAnswers.delete(promptId);
+      return {
+        ...createImmediateCancelledResult(),
+        status: reason,
+        promptId,
+      };
+    }
+
+    const finalRecord =
+      reason === "cancelled"
+        ? await cancelPromptInDbAndTelegram(prompt, TG_PROMPT_FOOTERS.cancelled)
+        : await expirePromptInDbAndTelegram(prompt);
+
+    const waiter = waitersByChat.get(prompt.chatId);
+    if (waiter?.promptId === prompt.id) {
+      waiter.cleanup();
+    }
+
+    const hydrated = hydrateSensitivePrompt(finalRecord);
+    sensitiveAnswers.delete(promptId);
+    return toFinalAskResult(hydrated, reason);
   };
 
   const runAttempt = async (params: {
@@ -352,7 +697,8 @@ export const createFlowManager = (
       chatId,
       activePrompt,
       remainingMs,
-      signal
+      signal,
+      options?.sensitive === true
     );
 
     if (outcome.kind === "cancelled") {
@@ -360,15 +706,20 @@ export const createFlowManager = (
         activePrompt,
         TG_PROMPT_FOOTERS.cancelled
       );
-      return toAskResult({ ...cancelled, status: "cancelled" }, false);
+      const hydrated = hydrateSensitivePrompt(cancelled);
+      sensitiveAnswers.delete(activePrompt.id);
+      return toFinalAskResult(hydrated, "cancelled");
     }
 
     if (outcome.kind === "timed_out") {
       const expired = await expirePromptInDbAndTelegram(activePrompt);
-      return toAskResult({ ...expired, status: "timed_out" }, false);
+      const hydrated = hydrateSensitivePrompt(expired);
+      sensitiveAnswers.delete(activePrompt.id);
+      return toFinalAskResult(hydrated, "timed_out");
     }
 
-    return toAskResult(outcome.prompt, outcome.prompt.status === "answered");
+    const hydrated = hydrateSensitivePrompt(outcome.prompt);
+    return toAskResult(hydrated, hydrated.status === "answered");
   };
 
   const ask = async (
@@ -542,13 +893,31 @@ export const createFlowManager = (
     }
 
     const answered = repos.answerPromptIfPending(waiter.promptId, {
-      answerText: text,
-      answerValue: text,
+      answerText: waiter.sensitive ? REDACTED_ANSWER_TEXT : text,
+      answerValue: waiter.sensitive ? REDACTED_ANSWER_TEXT : text,
       answerSource: isExplicitReply ? "reply" : "unreplied",
       answerMessageId: msg.message_id,
     });
     if (answered === null) {
       return false;
+    }
+
+    if (waiter.sensitive) {
+      storeSensitiveAnswer(answered.id, text);
+      try {
+        await telegram.deleteMessage(msg.chat.id, msg.message_id);
+      } catch (error) {
+        logger.debug("Ignored error deleting sensitive message on Telegram", {
+          promptId: answered.id,
+          chatId: msg.chat.id,
+          messageId: msg.message_id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      events.emit("prompt.updated", answered);
+      await safeMarkClosed(answered, TG_PROMPT_FOOTERS.answeredSensitive);
+      waiter.resolve(answered);
+      return true;
     }
 
     const inbound = repos.insertMessage({
@@ -583,6 +952,9 @@ export const createFlowManager = (
 
   return {
     ask,
+    startAttempt,
+    waitAttempt,
+    finalizeAttempt,
     tryHandleCallback,
     tryHandleMessage,
     hasActiveWaiter,

@@ -3,7 +3,11 @@ import type { ResolvedBotCopy } from "../bot/copy.js";
 import { resolveMenuButtonMatch } from "../bot/keyboard.js";
 import type { BotExtension } from "../bot/types.js";
 import { parseDuration } from "../core/duration.js";
-import { escapeHtml, TELEGRAM_MAX_MESSAGE_LENGTH } from "../core/format.js";
+import {
+  escapeHtml,
+  sliceSafeUtf16,
+  TELEGRAM_MAX_MESSAGE_LENGTH,
+} from "../core/format.js";
 import type { Logger } from "../core/logger.js";
 import type { PromptRecord, ReceiverRecord } from "../core/types.js";
 import type { PulsegramRepositories } from "../db/repositories.js";
@@ -24,9 +28,7 @@ import {
   INPUT_FIELD_PLACEHOLDER,
   MENU_BUTTON_LABELS,
   START_COMMAND_DESCRIPTION,
-  TG_BUTTONS,
   TG_MESSAGES,
-  TG_TOASTS,
 } from "./messages.js";
 
 export { MENU_BUTTON_LABELS } from "./messages.js";
@@ -214,12 +216,16 @@ export interface CommandContext {
     | ((cmd: string, args: string) => Promise<void>)
     | undefined;
   readonly onLeaveStage?:
-    | ((sendDefault: () => Promise<void>) => Promise<void>)
+    | ((
+        sendDefault: () => Promise<void>,
+        removedReceiver?: ReceiverRecord | null
+      ) => Promise<void>)
     | undefined;
   readonly onRemovedByAdminStage?:
     | ((
         targetUserId: number,
-        sendDefault: () => Promise<void>
+        sendDefault: () => Promise<void>,
+        removedReceiver?: ReceiverRecord | null
       ) => Promise<void>)
     | undefined;
   readonly markPromptCancelledOnTelegram: (
@@ -320,7 +326,8 @@ const buildPendingView = (ctx: CommandContext): CommandView => {
 
   const nowMs = Date.now();
   const lines = pending.map((p) => {
-    const preview = p.text.length > 60 ? `${p.text.slice(0, 57)}...` : p.text;
+    const preview =
+      p.text.length > 60 ? `${sliceSafeUtf16(p.text, 57)}...` : p.text;
     const src = p.source === null ? "" : ` [${escapeHtml(p.source)}]`;
     const exp =
       p.expiresAt === null
@@ -442,7 +449,7 @@ const buildHistoryView = (ctx: CommandContext, count: number): CommandView => {
       "\n",
       " "
     );
-    const preview = text.length > 80 ? `${text.slice(0, 77)}...` : text;
+    const preview = text.length > 80 ? `${sliceSafeUtf16(text, 77)}...` : text;
     return `${dir} ${escapeHtml(preview)}`;
   });
 
@@ -489,21 +496,22 @@ const formatSubscriberLabel = (r: ReceiverRecord): string => {
 const formatSubscriberLine = (
   r: ReceiverRecord,
   adminChatId: number,
-  nowMs: number
+  nowMs: number,
+  copy: ResolvedBotCopy
 ): string => {
   const cleanUsername =
     r.username === null ? "" : r.username.trim().replace(/^@+/u, "");
   const handle =
     cleanUsername.length > 0
       ? `@${escapeHtml(cleanUsername)}`
-      : TG_MESSAGES.subscriberNoUsername;
+      : copy.messages.subscriberNoUsername;
   const name = [r.firstName, r.lastName].filter(Boolean).join(" ").trim();
   const nameTag = name.length > 0 ? ` (${escapeHtml(name)})` : "";
   const adminTag =
-    r.userId === adminChatId ? TG_MESSAGES.subscriberAdminTag : "";
+    r.userId === adminChatId ? copy.messages.subscriberAdminTag : "";
   const muteTag =
     r.mutedUntil !== null && r.mutedUntil > nowMs
-      ? TG_MESSAGES.subscriberMutedTag
+      ? copy.messages.subscriberMutedTag
       : "";
   return `• <code>${String(r.userId)}</code> ${handle}${nameTag}${adminTag}${muteTag}`;
 };
@@ -529,7 +537,7 @@ const buildSubscribersView = (ctx: CommandContext): CommandView => {
 
   const nowMs = Date.now();
   const lines = receivers.map((r) =>
-    formatSubscriberLine(r, ctx.chatId, nowMs)
+    formatSubscriberLine(r, ctx.chatId, nowMs, copy)
   );
   const allRemovable = receivers.filter((r) => r.userId !== ctx.chatId);
   const removable = allRemovable.slice(0, MAX_SUBSCRIBER_REMOVE_BUTTONS);
@@ -541,7 +549,7 @@ const buildSubscribersView = (ctx: CommandContext): CommandView => {
       slice.map((r) => {
         const label = formatSubscriberLabel(r);
         const shortLabel =
-          label.length > 20 ? `${label.slice(0, 17)}...` : label;
+          label.length > 20 ? `${sliceSafeUtf16(label, 17)}...` : label;
         return {
           text: `🗑 ${shortLabel}`,
           callback_data: encodeCommandCallback({
@@ -709,6 +717,7 @@ const handleCancel = async (
   ctx: CommandContext,
   rawArgs: string
 ): Promise<void> => {
+  const copy = getCopy(ctx);
   const target = rawArgs.trim();
   if (target.length === 0) {
     await sendView(ctx, buildPendingView(ctx));
@@ -719,7 +728,7 @@ const handleCancel = async (
     const count = await cancelAllForChat(ctx);
     await ctx.telegram.sendMessage({
       chatId: ctx.chatId,
-      text: TG_MESSAGES.cancelAllHtml(count),
+      text: copy.messages.cancelAllHtml(count),
       isPreformattedHtml: true,
       parseMode: "HTML",
     });
@@ -732,7 +741,7 @@ const handleCancel = async (
   if (cancelled === null) {
     await ctx.telegram.sendMessage({
       chatId: ctx.chatId,
-      text: TG_MESSAGES.cancelNotFoundHtml(escapeHtml(target)),
+      text: copy.messages.cancelNotFoundHtml(escapeHtml(target)),
       isPreformattedHtml: true,
       parseMode: "HTML",
     });
@@ -743,7 +752,7 @@ const handleCancel = async (
   await ctx.markPromptCancelledOnTelegram(cancelled);
   await ctx.telegram.sendMessage({
     chatId: ctx.chatId,
-    text: TG_MESSAGES.cancelSingleHtml(escapeHtml(cancelled.shortId)),
+    text: copy.messages.cancelSingleHtml(escapeHtml(cancelled.shortId)),
     isPreformattedHtml: true,
     parseMode: "HTML",
   });
@@ -809,6 +818,7 @@ const handleUnmute = async (ctx: CommandContext): Promise<void> => {
   await ctx.telegram.sendMessage({
     chatId: ctx.chatId,
     text: copy.messages.unmutedHtml,
+    isPreformattedHtml: true,
     parseMode: "HTML",
   });
 };
@@ -828,8 +838,11 @@ const handleHistory = async (
   await sendView(ctx, buildHistoryView(ctx, count));
 };
 
-const performReceiverLeave = async (ctx: CommandContext): Promise<void> => {
+const performReceiverLeave = async (
+  ctx: CommandContext
+): Promise<ReceiverRecord | null> => {
   const copy = getCopy(ctx);
+  const departingReceiver = ctx.repos.getReceiverById(ctx.chatId);
   ctx.onCancelChatTasks?.(ctx.chatId);
   await ctx.clearAwaitingNewPassword(ctx.chatId, {
     updatedHtml: copy.messages.passwordCancelledHtml,
@@ -844,21 +857,23 @@ const performReceiverLeave = async (ctx: CommandContext): Promise<void> => {
   if (result.removed) {
     ctx.events.emit("receiver.removed", { userId: ctx.chatId });
   }
+  return departingReceiver;
 };
 
 const handleLeave = async (ctx: CommandContext): Promise<void> => {
   const copy = getCopy(ctx);
-  await performReceiverLeave(ctx);
+  const departingReceiver = await performReceiverLeave(ctx);
   const sendDefault = async (): Promise<void> => {
     await ctx.telegram.sendMessage({
       chatId: ctx.chatId,
       text: copy.messages.leaveDoneCommandHtml,
+      isPreformattedHtml: true,
       parseMode: "HTML",
       replyMarkup: { remove_keyboard: true },
     });
   };
   if (ctx.onLeaveStage !== undefined) {
-    await ctx.onLeaveStage(sendDefault);
+    await ctx.onLeaveStage(sendDefault, departingReceiver);
     return;
   }
   await sendDefault();
@@ -869,6 +884,7 @@ const removeSubscriberByAdmin = async (
   targetUserId: number
 ): Promise<boolean> => {
   const copy = getCopy(ctx);
+  const targetReceiver = ctx.repos.getReceiverById(targetUserId);
   ctx.onCancelChatTasks?.(targetUserId);
   await ctx.clearAwaitingNewPassword(targetUserId, {
     updatedHtml: copy.messages.passwordCancelledHtml,
@@ -889,6 +905,7 @@ const removeSubscriberByAdmin = async (
           await ctx.telegram.sendMessage({
             chatId: targetUserId,
             text: copy.messages.removedByAdminNoticeHtml,
+            isPreformattedHtml: true,
             parseMode: "HTML",
             replyMarkup: { remove_keyboard: true },
           });
@@ -901,7 +918,7 @@ const removeSubscriberByAdmin = async (
       };
       await (ctx.onRemovedByAdminStage === undefined
         ? sendDefault()
-        : ctx.onRemovedByAdminStage(targetUserId, sendDefault));
+        : ctx.onRemovedByAdminStage(targetUserId, sendDefault, targetReceiver));
     }
   }
   return result.removed;
@@ -912,6 +929,7 @@ const sendAdminOnlyMessage = async (ctx: CommandContext): Promise<void> => {
   await ctx.telegram.sendMessage({
     chatId: ctx.chatId,
     text: copy.messages.adminOnlyHtml,
+    isPreformattedHtml: true,
     parseMode: "HTML",
   });
 };
@@ -940,6 +958,7 @@ const handleRemoveSubscriberCommand = async (
     await sendAdminOnlyMessage(ctx);
     return;
   }
+  const copy = getCopy(ctx);
   const target = rawArgs.trim();
   if (target.length === 0) {
     await sendView(ctx, buildSubscribersView(ctx));
@@ -949,7 +968,7 @@ const handleRemoveSubscriberCommand = async (
   if (receiver === null) {
     await ctx.telegram.sendMessage({
       chatId: ctx.chatId,
-      text: TG_MESSAGES.subscriberNotFoundHtml(escapeHtml(target)),
+      text: copy.messages.subscriberNotFoundHtml(escapeHtml(target)),
       isPreformattedHtml: true,
       parseMode: "HTML",
     });
@@ -959,7 +978,7 @@ const handleRemoveSubscriberCommand = async (
   const label = formatSubscriberLabel(receiver);
   await ctx.telegram.sendMessage({
     chatId: ctx.chatId,
-    text: TG_MESSAGES.removedSubscriberConfirmHtml(
+    text: copy.messages.removedSubscriberConfirmHtml(
       receiver.userId,
       escapeHtml(label)
     ),
@@ -991,6 +1010,7 @@ const handlePasswordCommand = async (
     await ctx.telegram.sendMessage({
       chatId: ctx.chatId,
       text: copy.messages.passwordUpdatedMessageHtml,
+      isPreformattedHtml: true,
       parseMode: "HTML",
     });
     return;
@@ -1136,12 +1156,14 @@ export const handleCommandCallback = async (
     return;
   }
 
+  const copy = getCopy(ctx);
+
   switch (action.kind) {
     case "pending": {
       await answerQuietly(
         ctx.telegram,
         callbackQuery.id,
-        TG_TOASTS.pendingRefreshed
+        copy.toasts.pendingRefreshed
       );
       await editCallbackView(ctx, callbackQuery, buildPendingView(ctx));
       return;
@@ -1154,7 +1176,7 @@ export const handleCommandCallback = async (
         await answerQuietly(
           ctx.telegram,
           callbackQuery.id,
-          TG_TOASTS.promptAlreadyClosed
+          copy.toasts.promptAlreadyClosed
         );
       } else {
         ctx.events.emit("prompt.updated", cancelled);
@@ -1162,7 +1184,7 @@ export const handleCommandCallback = async (
         await answerQuietly(
           ctx.telegram,
           callbackQuery.id,
-          TG_TOASTS.cancelledPrompt(cancelled.shortId)
+          copy.toasts.cancelledPrompt(cancelled.shortId)
         );
       }
       await editCallbackView(ctx, callbackQuery, buildPendingView(ctx));
@@ -1173,7 +1195,7 @@ export const handleCommandCallback = async (
       await answerQuietly(
         ctx.telegram,
         callbackQuery.id,
-        TG_TOASTS.cancelledMultiplePrompts(count)
+        copy.toasts.cancelledMultiplePrompts(count)
       );
       await editCallbackView(ctx, callbackQuery, buildPendingView(ctx));
       return;
@@ -1188,7 +1210,7 @@ export const handleCommandCallback = async (
               inline_keyboard: [
                 [
                   {
-                    text: TG_BUTTONS.unmuteNow,
+                    text: copy.buttons.unmuteNow,
                     callback_data: encodeCommandCallback({ kind: "unmute" }),
                   },
                 ],
@@ -1200,9 +1222,9 @@ export const handleCommandCallback = async (
     }
     case "unmute": {
       ctx.repos.setReceiverMutedUntil(ctx.chatId, null);
-      await answerQuietly(ctx.telegram, callbackQuery.id, TG_TOASTS.unmuted);
+      await answerQuietly(ctx.telegram, callbackQuery.id, copy.toasts.unmuted);
       await editCallbackView(ctx, callbackQuery, {
-        html: TG_MESSAGES.unmutedHtml,
+        html: copy.messages.unmutedHtml,
         replyMarkup: { inline_keyboard: [] },
       });
       return;
@@ -1211,7 +1233,7 @@ export const handleCommandCallback = async (
       await answerQuietly(
         ctx.telegram,
         callbackQuery.id,
-        TG_TOASTS.showingHistory(action.count)
+        copy.toasts.showingHistory(action.count)
       );
       await editCallbackView(
         ctx,
@@ -1221,30 +1243,42 @@ export const handleCommandCallback = async (
       return;
     }
     case "leave_cancel": {
-      await answerQuietly(ctx.telegram, callbackQuery.id, TG_TOASTS.cancelled);
+      await answerQuietly(
+        ctx.telegram,
+        callbackQuery.id,
+        copy.toasts.cancelled
+      );
       await editCallbackView(ctx, callbackQuery, {
-        html: TG_MESSAGES.leaveCancelledHtml,
+        html: copy.messages.leaveCancelledHtml,
         replyMarkup: { inline_keyboard: [] },
       });
       return;
     }
     case "leave_yes": {
-      await performReceiverLeave(ctx);
+      const departingReceiver = await performReceiverLeave(ctx);
       await answerQuietly(
         ctx.telegram,
         callbackQuery.id,
-        TG_TOASTS.unregistered
+        copy.toasts.unregistered
       );
       await editCallbackView(ctx, callbackQuery, {
-        html: TG_MESSAGES.leaveDoneCallbackEditHtml,
+        html: copy.messages.leaveDoneCallbackEditHtml,
         replyMarkup: { inline_keyboard: [] },
       });
-      await ctx.telegram.sendMessage({
-        chatId: ctx.chatId,
-        text: TG_MESSAGES.leaveDoneCallbackFollowUpHtml,
-        parseMode: "HTML",
-        replyMarkup: { remove_keyboard: true },
-      });
+      const sendDefault = async (): Promise<void> => {
+        await ctx.telegram.sendMessage({
+          chatId: ctx.chatId,
+          text: copy.messages.leaveDoneCallbackFollowUpHtml,
+          isPreformattedHtml: true,
+          parseMode: "HTML",
+          replyMarkup: { remove_keyboard: true },
+        });
+      };
+      if (ctx.onLeaveStage !== undefined) {
+        await ctx.onLeaveStage(sendDefault, departingReceiver);
+        break;
+      }
+      await sendDefault();
       break;
     }
     default: {

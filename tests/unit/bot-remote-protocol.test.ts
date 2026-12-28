@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
 
 import { defineBot } from "../../src/bot/builder.js";
+import { resolveBotCopy } from "../../src/bot/copy.js";
 import {
   BotCallbackAnswerBodySchema,
   BotClearButtonsBodySchema,
+  BotCopyOverridesSchema,
   BotDeleteBodySchema,
   BotEditBodySchema,
   BotFlowAskBodySchema,
+  BotFlowFinalizeBodySchema,
+  BotFlowStartBodySchema,
+  BotFlowWaitBodySchema,
   BotRefreshKeyboardBodySchema,
   BotReplyBodySchema,
   BotReplyFileJsonBodySchema,
@@ -16,6 +21,7 @@ import {
   serializeBotManifest,
   UserStatePutBodySchema,
 } from "../../src/bot/remote-protocol.js";
+import type { BotExtension } from "../../src/bot/types.js";
 
 describe("serializeBotManifest & RemoteBotManifestSchema", () => {
   it("serializes a full BotExtension into a schema-valid manifest", () => {
@@ -244,8 +250,69 @@ describe("Remote RPC body schemas", () => {
       })
     ).toMatchObject({ chatId: 123, question: "Your name?" });
 
+    expect(
+      BotFlowStartBodySchema.parse({
+        chatId: 123,
+        question: "Start?",
+        ttlMs: 10_000,
+      })
+    ).toMatchObject({ chatId: 123, question: "Start?" });
+
+    expect(BotFlowWaitBodySchema.parse({ timeoutMs: 250_000 })).toEqual({
+      timeoutMs: 250_000,
+    });
+
+    expect(BotFlowFinalizeBodySchema.parse({ reason: "timed_out" })).toEqual({
+      reason: "timed_out",
+    });
+
     expect(UserStatePutBodySchema.parse({ value: { step: 2 } })).toEqual({
       value: { step: 2 },
     });
+  });
+
+  it("rejects and strips function-key overrides in BotCopyOverridesSchema and resolveBotCopy", () => {
+    expect(
+      BotCopyOverridesSchema.safeParse({
+        messages: { statusHtml: "not-a-function" },
+      }).success
+    ).toBe(false);
+    expect(
+      BotCopyOverridesSchema.safeParse({
+        toasts: { selectedOption: "not-a-function" },
+      }).success
+    ).toBe(false);
+    expect(
+      BotCopyOverridesSchema.safeParse({
+        buttons: { muteDurations: "not-an-object" },
+      }).success
+    ).toBe(false);
+
+    // Even untyped in-process callers cannot overwrite functions or nested objects
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- intentionally simulating untyped JS caller
+    const maliciousExt = {
+      copy: {
+        messages: {
+          statusHtml: "overwritten",
+          unmutedHtml: "Custom unmuted",
+        },
+        toasts: {
+          selectedOption: "overwritten",
+          unmuted: "Custom toast",
+        },
+        buttons: {
+          muteDurations: "overwritten",
+          cancel: "Custom cancel",
+        },
+      },
+    } as unknown as BotExtension;
+
+    const resolved = resolveBotCopy(maliciousExt);
+    expect(typeof resolved.messages.statusHtml).toBe("function");
+    expect(typeof resolved.toasts.selectedOption).toBe("function");
+    expect(typeof resolved.buttons.muteDurations).toBe("object");
+    expect(resolved.messages.unmutedHtml).toBe("Custom unmuted");
+    expect(resolved.toasts.unmuted).toBe("Custom toast");
+    expect(resolved.buttons.cancel).toBe("Custom cancel");
   });
 });

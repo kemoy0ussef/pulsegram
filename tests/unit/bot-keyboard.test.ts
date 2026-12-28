@@ -348,4 +348,26 @@ describe("bot keyboard builder & label resolver", () => {
     }
     expect(resolveMenuButtonMatch("Unknown", ext)).toBeNull();
   });
+
+  it("does not match hidden built-in button effective or legacy labels", () => {
+    const ext: BotExtension = {
+      keyboard: {
+        hideBuiltins: ["mute", "leave"],
+        builtinLabels: {
+          mute: "Silence Bot",
+        },
+      },
+    };
+
+    expect(resolveMenuButtonMatch("Silence Bot", ext)).toBeNull();
+    expect(resolveMenuButtonMatch("🔕 كتم التنبيهات", ext)).toBeNull();
+    expect(resolveMenuButtonMatch("🔕 Mute", ext)).toBeNull();
+    expect(resolveMenuButtonMatch("🚪 Leave", ext)).toBeNull();
+
+    const unmuteMatch = resolveMenuButtonMatch("🔔 Unmute", ext);
+    expect(unmuteMatch?.kind).toBe("builtin");
+    if (unmuteMatch?.kind === "builtin") {
+      expect(unmuteMatch.builtinId).toBe("unmute");
+    }
+  });
 });

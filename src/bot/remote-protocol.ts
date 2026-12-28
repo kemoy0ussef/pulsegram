@@ -423,13 +423,62 @@ const RemoteStageManifestEntrySchema = z.object({
   hasHandler: z.boolean(),
 });
 
-const BotCopyOverridesSchema = z.object({
+const BotCopyButtonsOverrideSchema = z.strictObject({
+  refresh: z.string().optional(),
+  cancelAll: z.string().optional(),
+  unmuteNow: z.string().optional(),
+  confirmLeave: z.string().optional(),
+  confirmRemove: z.string().optional(),
+  cancel: z.string().optional(),
+});
+
+const BotCopyToastsOverrideSchema = z.strictObject({
+  adminOnly: z.string().optional(),
+  subscribersRefreshed: z.string().optional(),
+  subscriberNotFound: z.string().optional(),
+  subscriberAlreadyRemoved: z.string().optional(),
+  promptAlreadyClosed: z.string().optional(),
+  cancelled: z.string().optional(),
+  statusRefreshed: z.string().optional(),
+  pendingRefreshed: z.string().optional(),
+  invalidDuration: z.string().optional(),
+  unmuted: z.string().optional(),
+  unregistered: z.string().optional(),
+  unrecognizedButton: z.string().optional(),
+  promptInactive: z.string().optional(),
+});
+
+const BotCopyMessagesOverrideSchema = z.strictObject({
+  helpHtml: z.string().optional(),
+  pendingEmptyHtml: z.string().optional(),
+  mutePromptLine: z.string().optional(),
+  unmutedHtml: z.string().optional(),
+  historyEmptyHtml: z.string().optional(),
+  leaveConfirmHtml: z.string().optional(),
+  leaveCancelledHtml: z.string().optional(),
+  leaveDoneCommandHtml: z.string().optional(),
+  leaveDoneCallbackEditHtml: z.string().optional(),
+  leaveDoneCallbackFollowUpHtml: z.string().optional(),
+  adminOnlyHtml: z.string().optional(),
+  subscribersEmptyHtml: z.string().optional(),
+  removedByAdminNoticeHtml: z.string().optional(),
+  passwordPromptHtml: z.string().optional(),
+  passwordUpdatedEditHtml: z.string().optional(),
+  passwordUpdatedMessageHtml: z.string().optional(),
+  passwordCancelledHtml: z.string().optional(),
+  passwordExpiredHtml: z.string().optional(),
+  passwordEmptyHtml: z.string().optional(),
+  registrationWelcomeHtml: z.string().optional(),
+  registrationInvalidPasswordHtml: z.string().optional(),
+});
+
+export const BotCopyOverridesSchema = z.strictObject({
   startCommandDescription: z.string().optional(),
   inputFieldPlaceholder: z.string().optional(),
   oversizeDocumentCaption: z.string().optional(),
-  buttons: z.record(z.string(), z.string()).optional(),
-  toasts: z.record(z.string(), z.string()).optional(),
-  messages: z.record(z.string(), z.string()).optional(),
+  buttons: BotCopyButtonsOverrideSchema.optional(),
+  toasts: BotCopyToastsOverrideSchema.optional(),
+  messages: BotCopyMessagesOverrideSchema.optional(),
 });
 
 export const RemoteBotManifestSchema = z.object({
@@ -587,6 +636,28 @@ export const BotFlowAskBodySchema = z.object({
   source: z.string().optional(),
   silent: z.boolean().optional(),
   correlationId: z.string().optional(),
+  sensitive: z.boolean().optional(),
+});
+
+export const BotFlowStartBodySchema = z.object({
+  chatId: z.number().int().positive(),
+  question: z.string().min(1),
+  buttons: z.array(z.union([z.string(), PromptButtonSchema])).optional(),
+  ttlMs: z.number().int().positive().optional(),
+  allowUnreplied: z.boolean().optional(),
+  editOnClose: z.boolean().optional(),
+  source: z.string().optional(),
+  silent: z.boolean().optional(),
+  correlationId: z.string().optional(),
+  sensitive: z.boolean().optional(),
+});
+
+export const BotFlowWaitBodySchema = z.object({
+  timeoutMs: z.number().int().positive().optional(),
+});
+
+export const BotFlowFinalizeBodySchema = z.object({
+  reason: z.enum(["cancelled", "timed_out"]),
 });
 
 export const UserStatePutBodySchema = z.object({

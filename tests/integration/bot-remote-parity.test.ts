@@ -4,9 +4,13 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { createBot, defineBot } from "../../src/bot/builder.js";
 import { resolveConfig } from "../../src/core/config.js";
+import { TG_PROMPT_FOOTERS } from "../../src/hub/messages.js";
 import { startHubDaemon } from "../../src/hub/server.js";
 import { createClient } from "../../src/sdk/client.js";
-import { encodeExtensionCallback } from "../../src/telegram/callback.js";
+import {
+  encodeCallbackData,
+  encodeExtensionCallback,
+} from "../../src/telegram/callback.js";
 import type { TelegramUpdate, TelegramUser } from "../../src/telegram/types.js";
 import { createMockTelegramServer } from "../helpers/mock-telegram.js";
 import type { MockTelegramServer } from "../helpers/mock-telegram.js";
@@ -794,6 +798,199 @@ describe("Phase 5: Remote Execution Bridge Parity & Resilience", () => {
         )
       );
     } finally {
+      await connected.disconnect();
+      await hub.close();
+      await mock.close();
+    }
+  });
+
+  it("handles remote-attached sensitive ctx.ask() without leaking secrets to Telegram, SQLite, or SSE and preserves Cancel button", async () => {
+    const mock = await createMockTelegramServer();
+    const dir = makeTempDir();
+    const hub = await startVanillaHub(mock, dir);
+
+    const validatedInputs: (string | null)[] = [];
+    const capturedResults: {
+      readonly text: string | null;
+      readonly value: string | null;
+      readonly source: string | null;
+    }[] = [];
+
+    const bot = createBot({ dataDir: dir, loadDotEnv: false })
+      .registration({ mode: "open" })
+      .command("token", async (ctx) => {
+        const res = await ctx.ask("Enter remote secret:", {
+          sensitive: true,
+          buttons: [{ label: "Cancel", value: "cancel" }],
+          timeoutMs: 5000,
+          validate: (ans) => {
+            validatedInputs.push(ans.text);
+            if (ans.source === "button") {
+              return true;
+            }
+            return (ans.text ?? "").startsWith("tok-")
+              ? true
+              : "Token must start with tok-.";
+          },
+        });
+        capturedResults.push({
+          text: res.text,
+          value: res.value,
+          source: res.source,
+        });
+        await ctx.reply("Remote secret flow done");
+      });
+
+    const connected = await bot.connect({
+      hubUrl: hub.hubUrl,
+      hubSecret: hub.hubSecret,
+      reconnect: false,
+    });
+
+    const sseAbort = new AbortController();
+    const sseChunks: string[] = [];
+    const sseRes = await fetch(`${hub.hubUrl}/v1/events`, {
+      headers: { authorization: `Bearer ${hub.hubSecret}` },
+      signal: sseAbort.signal,
+    });
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body?.getReader();
+    const decoder = new TextDecoder();
+    const pumpSse = async (): Promise<void> => {
+      if (reader === undefined) {
+        return;
+      }
+      try {
+        const next = await reader.read();
+        if (next.done) {
+          return;
+        }
+        const chunk: unknown = next.value;
+        if (chunk instanceof Uint8Array) {
+          sseChunks.push(decoder.decode(chunk, { stream: true }));
+        }
+        await pumpSse();
+      } catch {
+        // Expected on abort
+      }
+    };
+    const sseDone = pumpSse();
+
+    try {
+      const judy = makeUser(802, "Judy");
+      pushText(mock, judy, "/start");
+      await waitFor(() => getSentTexts(mock, 802).length >= 1);
+
+      const badSecret = "wrong-token-value";
+      const realSecret = "tok-remote-ultra-secret-777";
+
+      pushText(mock, judy, "/token");
+      await waitFor(() =>
+        getSentTexts(mock, 802).some((t) => t.includes("Enter remote secret:"))
+      );
+
+      const badMsgId = pushText(mock, judy, badSecret);
+      await waitFor(() =>
+        getSentTexts(mock, 802).some((t) =>
+          t.includes("Token must start with tok-.")
+        )
+      );
+
+      const realMsgId = pushText(mock, judy, realSecret);
+      await waitFor(() =>
+        getSentTexts(mock, 802).some((t) =>
+          t.includes("Remote secret flow done")
+        )
+      );
+      await waitFor(
+        () =>
+          mock.calls.filter(
+            (c) =>
+              c.method === "editMessageText" &&
+              typeof c.body?.text === "string" &&
+              c.body.text.includes(TG_PROMPT_FOOTERS.answeredSensitive)
+          ).length >= 2
+      );
+
+      expect(validatedInputs).toEqual([badSecret, realSecret]);
+      expect(capturedResults[0]).toEqual({
+        text: realSecret,
+        value: realSecret,
+        source: "unreplied",
+      });
+
+      // Both user secret messages were deleted on Telegram
+      const deletedIds = mock.calls
+        .filter((c) => c.method === "deleteMessage")
+        .map((c) => c.body?.message_id);
+      expect(deletedIds).toContain(badMsgId);
+      expect(deletedIds).toContain(realMsgId);
+
+      // Edited prompt messages use masked footer and never contain secrets
+      const editCalls = mock.calls.filter(
+        (c) => c.method === "editMessageText"
+      );
+      const editsJson = JSON.stringify(editCalls);
+      expect(editsJson).toContain(TG_PROMPT_FOOTERS.answeredSensitive);
+      expect(editsJson).not.toContain(badSecret);
+      expect(editsJson).not.toContain(realSecret);
+
+      // SQLite prompts and messages tables do not contain secrets
+      const promptsJson = JSON.stringify(
+        hub.repos.listPrompts({ chatId: 802 })
+      );
+      const messagesJson = JSON.stringify(
+        hub.repos.listMessages({ chatId: 802 })
+      );
+      expect(promptsJson).toContain("[redacted]");
+      expect(promptsJson).not.toContain(badSecret);
+      expect(promptsJson).not.toContain(realSecret);
+      expect(messagesJson).not.toContain(badSecret);
+      expect(messagesJson).not.toContain(realSecret);
+
+      // SSE events do not contain secrets
+      await waitFor(() => sseChunks.join("").includes("prompt.updated"));
+      const ssePayload = sseChunks.join("");
+      expect(ssePayload).not.toContain(badSecret);
+      expect(ssePayload).not.toContain(realSecret);
+
+      // Inline Cancel button still works on sensitive prompt over remote bridge
+      const beforeSecondDone = getSentTexts(mock, 802).filter((t) =>
+        t.includes("Remote secret flow done")
+      ).length;
+      pushText(mock, judy, "/token");
+      await waitFor(
+        () =>
+          hub.repos.listPrompts({ chatId: 802, status: "pending" }).length === 1
+      );
+      const [pending] = hub.repos.listPrompts({
+        chatId: 802,
+        status: "pending",
+      });
+      if (pending === undefined) {
+        throw new Error("Expected pending remote sensitive prompt");
+      }
+      pushCallback(
+        mock,
+        judy,
+        "cb-remote-sensitive-cancel",
+        encodeCallbackData(pending.shortId, 0),
+        pending.telegramMessageId ?? 9001
+      );
+      await waitFor(
+        () =>
+          getSentTexts(mock, 802).filter((t) =>
+            t.includes("Remote secret flow done")
+          ).length > beforeSecondDone
+      );
+      expect(capturedResults[1]).toEqual({
+        text: "Cancel",
+        value: "cancel",
+        source: "button",
+      });
+    } finally {
+      sseAbort.abort();
+      await sseDone;
       await connected.disconnect();
       await hub.close();
       await mock.close();

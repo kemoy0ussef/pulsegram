@@ -279,7 +279,9 @@ export const runInitCommand = async (
   const savedPath = saveConfigFile(resolved.dataDir, fileConfig);
 
   if (existsSync(getDatabasePath(resolved.dataDir))) {
-    const db = openPulsegramDatabase(resolved.dataDir);
+    const db = openPulsegramDatabase(resolved.dataDir, {
+      checkpointOnClose: false,
+    });
     try {
       const repos = createRepositories(db);
       repos.deleteState(REGISTRATION_PASSWORD_HASH_STATE_KEY);

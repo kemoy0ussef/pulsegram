@@ -101,28 +101,112 @@ export interface ResolvedBotCopy {
   readonly messages: ResolvedBotMessagesCopy;
 }
 
+const ALLOWED_BUTTON_OVERRIDE_KEYS = [
+  "refresh",
+  "cancelAll",
+  "unmuteNow",
+  "confirmLeave",
+  "confirmRemove",
+  "cancel",
+] as const;
+
+const ALLOWED_TOAST_OVERRIDE_KEYS = [
+  "adminOnly",
+  "subscribersRefreshed",
+  "subscriberNotFound",
+  "subscriberAlreadyRemoved",
+  "promptAlreadyClosed",
+  "cancelled",
+  "statusRefreshed",
+  "pendingRefreshed",
+  "invalidDuration",
+  "unmuted",
+  "unregistered",
+  "unrecognizedButton",
+  "promptInactive",
+] as const;
+
+const ALLOWED_MESSAGE_OVERRIDE_KEYS = [
+  "helpHtml",
+  "pendingEmptyHtml",
+  "mutePromptLine",
+  "unmutedHtml",
+  "historyEmptyHtml",
+  "leaveConfirmHtml",
+  "leaveCancelledHtml",
+  "leaveDoneCommandHtml",
+  "leaveDoneCallbackEditHtml",
+  "leaveDoneCallbackFollowUpHtml",
+  "adminOnlyHtml",
+  "subscribersEmptyHtml",
+  "removedByAdminNoticeHtml",
+  "passwordPromptHtml",
+  "passwordUpdatedEditHtml",
+  "passwordUpdatedMessageHtml",
+  "passwordCancelledHtml",
+  "passwordExpiredHtml",
+  "passwordEmptyHtml",
+  "registrationWelcomeHtml",
+  "registrationInvalidPasswordHtml",
+] as const;
+
+const pickAllowedStringOverrides = <K extends string>(
+  source: Readonly<Record<string, unknown>> | undefined,
+  allowedKeys: readonly K[]
+): Partial<Record<K, string>> => {
+  const result: Partial<Record<K, string>> = {};
+  if (source === undefined || typeof source !== "object") {
+    return result;
+  }
+  for (const key of allowedKeys) {
+    const value = source[key];
+    if (typeof value === "string") {
+      result[key] = value;
+    }
+  }
+  return result;
+};
+
 export const resolveBotCopy = (extension?: BotExtension): ResolvedBotCopy => {
   const copy = extension?.copy;
-  const helpHtml = copy?.messages?.helpHtml ?? TG_MESSAGES.helpHtml;
+  const buttonOverrides = pickAllowedStringOverrides(
+    copy?.buttons,
+    ALLOWED_BUTTON_OVERRIDE_KEYS
+  );
+  const toastOverrides = pickAllowedStringOverrides(
+    copy?.toasts,
+    ALLOWED_TOAST_OVERRIDE_KEYS
+  );
+  const messageOverrides = pickAllowedStringOverrides(
+    copy?.messages,
+    ALLOWED_MESSAGE_OVERRIDE_KEYS
+  );
+  const helpHtml = messageOverrides.helpHtml ?? TG_MESSAGES.helpHtml;
 
   return {
     startCommandDescription:
-      copy?.startCommandDescription ?? START_COMMAND_DESCRIPTION,
+      typeof copy?.startCommandDescription === "string"
+        ? copy.startCommandDescription
+        : START_COMMAND_DESCRIPTION,
     inputFieldPlaceholder:
-      copy?.inputFieldPlaceholder ?? INPUT_FIELD_PLACEHOLDER,
+      typeof copy?.inputFieldPlaceholder === "string"
+        ? copy.inputFieldPlaceholder
+        : INPUT_FIELD_PLACEHOLDER,
     oversizeDocumentCaption:
-      copy?.oversizeDocumentCaption ?? OVERSIZE_DOCUMENT_CAPTION,
+      typeof copy?.oversizeDocumentCaption === "string"
+        ? copy.oversizeDocumentCaption
+        : OVERSIZE_DOCUMENT_CAPTION,
     buttons: {
       ...TG_BUTTONS,
-      ...copy?.buttons,
+      ...buttonOverrides,
     },
     toasts: {
       ...TG_TOASTS,
-      ...copy?.toasts,
+      ...toastOverrides,
     },
     messages: {
       ...TG_MESSAGES,
-      ...copy?.messages,
+      ...messageOverrides,
       helpHtml,
       alreadyRegisteredHtml: () => `أنت مسجّل بالفعل!\n\n${helpHtml}`,
       registrationSuccessHtml: (userId: number) =>

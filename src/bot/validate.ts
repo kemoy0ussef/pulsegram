@@ -55,6 +55,12 @@ const isBuiltinMenuButtonId = (value: string): value is BuiltinMenuButtonId =>
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null;
 
+const assertOptionalFunction = (value: unknown, fieldPath: string): void => {
+  if (value !== undefined && typeof value !== "function") {
+    throw createValidationError(`Invalid ${fieldPath}: expected a function`);
+  }
+};
+
 const validateKeyboardRows = (
   rows: readonly BotKeyboardLayoutRow[],
   contextLabel: string
@@ -137,6 +143,14 @@ const validateRegistration = (extension: BotExtension): void => {
       `Invalid registration.mode "${mode}": expected "password" or "open"`
     );
   }
+  assertOptionalFunction(
+    extension.registration?.beforeRegister,
+    "registration.beforeRegister"
+  );
+  assertOptionalFunction(
+    extension.registration?.beforeFinalizeRegister,
+    "registration.beforeFinalizeRegister"
+  );
 };
 
 const validateKeyboardAndResolveBuiltins = (
@@ -193,6 +207,7 @@ const validateKeyboardAndResolveBuiltins = (
       "keyboard.unregisteredKeyboard"
     );
   }
+  assertOptionalFunction(keyboard?.layout, "keyboard.layout");
 
   const activeBuiltinLabels = new Map<string, BuiltinMenuButtonId>();
   for (const [id, label] of effectiveLabels) {
@@ -201,6 +216,52 @@ const validateKeyboardAndResolveBuiltins = (
     }
   }
   return activeBuiltinLabels;
+};
+
+const validateMenuButtonOptions = (
+  btn: BotMenuButtonDefinition,
+  id: string
+): void => {
+  if (
+    btn.row !== undefined &&
+    (!Number.isSafeInteger(btn.row) || btn.row < 0)
+  ) {
+    throw createValidationError(
+      `Invalid row ${String(btn.row)} on menuButton "${id}": must be a non-negative safe integer`
+    );
+  }
+  if (btn.order !== undefined && !Number.isFinite(btn.order)) {
+    throw createValidationError(
+      `Invalid order ${String(btn.order)} on menuButton "${id}": must be a finite number`
+    );
+  }
+  if (btn.placement !== undefined && !VALID_PLACEMENTS.has(btn.placement)) {
+    throw createValidationError(
+      `Invalid placement "${btn.placement}" on menuButton "${id}"`
+    );
+  }
+  if (
+    btn.visibility !== undefined &&
+    typeof btn.visibility !== "function" &&
+    !VALID_VISIBILITY_STRINGS.has(btn.visibility)
+  ) {
+    throw createValidationError(
+      `Invalid visibility "${btn.visibility}" on menuButton "${id}"`
+    );
+  }
+  if (
+    btn.concurrency !== undefined &&
+    !VALID_CONCURRENCY_POLICIES.has(btn.concurrency)
+  ) {
+    throw createValidationError(
+      `Invalid concurrency "${btn.concurrency}" on menuButton "${id}"`
+    );
+  }
+  if (typeof btn.handler !== "function") {
+    throw createValidationError(
+      `Invalid handler on menuButton "${id}": expected a function`
+    );
+  }
 };
 
 const validateMenuButtons = (
@@ -243,43 +304,11 @@ const validateMenuButtons = (
     }
     seenLabels.add(label);
 
-    if (
-      btn.row !== undefined &&
-      (!Number.isSafeInteger(btn.row) || btn.row < 0)
-    ) {
-      throw createValidationError(
-        `Invalid row ${String(btn.row)} on menuButton "${id}": must be a non-negative safe integer`
-      );
-    }
-    if (btn.order !== undefined && !Number.isFinite(btn.order)) {
-      throw createValidationError(
-        `Invalid order ${String(btn.order)} on menuButton "${id}": must be a finite number`
-      );
-    }
-    if (btn.placement !== undefined && !VALID_PLACEMENTS.has(btn.placement)) {
-      throw createValidationError(
-        `Invalid placement "${btn.placement}" on menuButton "${id}"`
-      );
-    }
-    if (
-      btn.visibility !== undefined &&
-      typeof btn.visibility !== "function" &&
-      !VALID_VISIBILITY_STRINGS.has(btn.visibility)
-    ) {
-      throw createValidationError(
-        `Invalid visibility "${btn.visibility}" on menuButton "${id}"`
-      );
-    }
-    if (
-      btn.concurrency !== undefined &&
-      !VALID_CONCURRENCY_POLICIES.has(btn.concurrency)
-    ) {
-      throw createValidationError(
-        `Invalid concurrency "${btn.concurrency}" on menuButton "${id}"`
-      );
-    }
+    validateMenuButtonOptions(btn, id);
   }
 };
+
+const MAX_TELEGRAM_COMMAND_DESCRIPTION_LENGTH = 256;
 
 const validateCommands = (
   commands: readonly BotCommandDefinition[] | undefined
@@ -304,13 +333,18 @@ const validateCommands = (
     }
     seenNames.add(normalized);
 
-    if (
-      cmd.showInMenu === true &&
-      (cmd.description === undefined || cmd.description.trim().length === 0)
-    ) {
-      throw createValidationError(
-        `Command "${trimmedName}" must provide a non-empty description when showInMenu is true`
-      );
+    if (cmd.showInMenu === true) {
+      const trimmedDesc = cmd.description?.trim() ?? "";
+      if (trimmedDesc.length === 0) {
+        throw createValidationError(
+          `Command "${trimmedName}" must provide a non-empty description when showInMenu is true`
+        );
+      }
+      if (trimmedDesc.length > MAX_TELEGRAM_COMMAND_DESCRIPTION_LENGTH) {
+        throw createValidationError(
+          `Command "${trimmedName}" description exceeds Telegram's ${String(MAX_TELEGRAM_COMMAND_DESCRIPTION_LENGTH)}-character limit`
+        );
+      }
     }
 
     if (cmd.access !== undefined && !VALID_ACCESS_LEVELS.has(cmd.access)) {
@@ -324,6 +358,11 @@ const validateCommands = (
     ) {
       throw createValidationError(
         `Invalid concurrency "${cmd.concurrency}" on command "${trimmedName}"`
+      );
+    }
+    if (typeof cmd.handler !== "function") {
+      throw createValidationError(
+        `Invalid handler on command "${trimmedName}": expected a function`
       );
     }
   }
@@ -368,6 +407,11 @@ const validateActions = (
         `Invalid concurrency "${action.concurrency}" on action "${action.id}"`
       );
     }
+    if (typeof action.handler !== "function") {
+      throw createValidationError(
+        `Invalid handler on action "${action.id}": expected a function`
+      );
+    }
   }
 };
 
@@ -391,6 +435,48 @@ const isBotMessagePayload = (value: unknown): value is StageMessageInput =>
     !("message" in value) &&
     !("handler" in value));
 
+const STAGE_HOOK_KEYS = ["mode", "message", "handler"] as const;
+const STAGE_PAYLOAD_KEYS = [
+  "text",
+  "html",
+  "inlineButtons",
+  "replyKeyboard",
+  "silent",
+] as const;
+
+const hasAnyKey = (
+  record: Record<string, unknown>,
+  keys: readonly string[]
+): boolean => keys.some((key) => key in record);
+
+const validateStageHookObject = (
+  stageName: keyof BotStagesConfig,
+  hook: Record<string, unknown>
+): void => {
+  const modeValue = hook.mode;
+  if (
+    modeValue !== undefined &&
+    (typeof modeValue !== "string" || !VALID_STAGE_MODES.has(modeValue))
+  ) {
+    const display =
+      typeof modeValue === "string" ? modeValue : typeof modeValue;
+    throw createValidationError(
+      `Invalid stages.${stageName}.mode "${display}": expected "replace", "before", or "after"`
+    );
+  }
+  assertOptionalFunction(hook.handler, `stages.${stageName}.handler`);
+  const msgValue = hook.message;
+  if (msgValue !== undefined && typeof msgValue !== "function") {
+    if (isBotMessagePayload(msgValue)) {
+      validateMessagePayload(msgValue, `stages.${stageName}.message`);
+    } else {
+      throw createValidationError(
+        `Invalid stages.${stageName}.message payload`
+      );
+    }
+  }
+};
+
 const validateSingleStage = (
   stageName: keyof BotStagesConfig,
   hook: unknown
@@ -406,28 +492,17 @@ const validateSingleStage = (
     throw createValidationError(`Invalid stages.${stageName} configuration`);
   }
 
-  if ("mode" in hook || "message" in hook || "handler" in hook) {
-    const modeValue = hook.mode;
-    if (
-      modeValue !== undefined &&
-      (typeof modeValue !== "string" || !VALID_STAGE_MODES.has(modeValue))
-    ) {
-      const display =
-        typeof modeValue === "string" ? modeValue : typeof modeValue;
-      throw createValidationError(
-        `Invalid stages.${stageName}.mode "${display}": expected "replace", "before", or "after"`
-      );
-    }
-    const msgValue = hook.message;
-    if (msgValue !== undefined && typeof msgValue !== "function") {
-      if (isBotMessagePayload(msgValue)) {
-        validateMessagePayload(msgValue, `stages.${stageName}.message`);
-      } else {
-        throw createValidationError(
-          `Invalid stages.${stageName}.message payload`
-        );
-      }
-    }
+  const hasHookKeys = hasAnyKey(hook, STAGE_HOOK_KEYS);
+  const hasPayloadKeys = hasAnyKey(hook, STAGE_PAYLOAD_KEYS);
+
+  if (hasHookKeys && hasPayloadKeys) {
+    throw createValidationError(
+      `Invalid stages.${stageName}: cannot mix hook keys (mode/message/handler) with direct message payload keys (text/html/inlineButtons/replyKeyboard/silent)`
+    );
+  }
+
+  if (hasHookKeys) {
+    validateStageHookObject(stageName, hook);
     return;
   }
 
@@ -446,6 +521,33 @@ const validateStages = (stages: BotStagesConfig | undefined): void => {
   }
 };
 
+const validateRuntimeHandlers = (extension: BotExtension): void => {
+  if (extension.middleware !== undefined) {
+    if (!Array.isArray(extension.middleware)) {
+      throw createValidationError("Invalid middleware: expected an array");
+    }
+    for (const [index, entry] of extension.middleware.entries()) {
+      if (typeof entry !== "function") {
+        throw createValidationError(
+          `Invalid middleware[${String(index)}]: expected a function`
+        );
+      }
+    }
+  }
+  if (
+    extension.onMessage !== undefined &&
+    typeof extension.onMessage !== "function"
+  ) {
+    throw createValidationError("Invalid onMessage: expected a function");
+  }
+  if (
+    extension.onError !== undefined &&
+    typeof extension.onError !== "function"
+  ) {
+    throw createValidationError("Invalid onError: expected a function");
+  }
+};
+
 export const validateBotExtension = (extension: BotExtension): void => {
   validateRegistration(extension);
   const activeBuiltinLabels = validateKeyboardAndResolveBuiltins(
@@ -455,4 +557,5 @@ export const validateBotExtension = (extension: BotExtension): void => {
   validateCommands(extension.commands);
   validateActions(extension.actions);
   validateStages(extension.stages);
+  validateRuntimeHandlers(extension);
 };

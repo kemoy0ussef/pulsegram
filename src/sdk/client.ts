@@ -120,7 +120,9 @@ const withLocalRepos = <T>(
       "No registered receivers database found. Start the hub daemon and register users via /start first."
     );
   }
-  const database = openPulsegramDatabase(config.dataDir);
+  const database = openPulsegramDatabase(config.dataDir, {
+    checkpointOnClose: false,
+  });
   try {
     return fn(createRepositories(database));
   } finally {

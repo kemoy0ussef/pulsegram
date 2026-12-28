@@ -1,10 +1,13 @@
 import { randomBytes } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -191,16 +194,39 @@ export const ensureHubSecret = (dataDir: string): string => {
 
   mkdirSync(dataDir, { recursive: true });
   const generated = randomBytes(32).toString("hex");
-  writeFileSync(secretPath, `${generated}\n`, {
-    encoding: "utf-8",
-    mode: 0o600,
-  });
-
-  if (process.platform !== "win32") {
-    chmodSync(secretPath, 0o600);
+  try {
+    const fd = openSync(secretPath, "wx", 0o600);
+    try {
+      writeSync(fd, `${generated}\n`, undefined, "utf-8");
+    } finally {
+      closeSync(fd);
+    }
+    if (process.platform !== "win32") {
+      chmodSync(secretPath, 0o600);
+    }
+    return generated;
+  } catch (error) {
+    const isExists =
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      error.code === "EEXIST";
+    if (!isExists) {
+      throw error;
+    }
+    const existing = readFileSync(secretPath, "utf-8").trim();
+    if (existing.length >= 16) {
+      return existing;
+    }
+    writeFileSync(secretPath, `${generated}\n`, {
+      encoding: "utf-8",
+      mode: 0o600,
+    });
+    if (process.platform !== "win32") {
+      chmodSync(secretPath, 0o600);
+    }
+    return generated;
   }
-
-  return generated;
 };
 
 export const readHubSecretIfExists = (dataDir: string): string | undefined => {

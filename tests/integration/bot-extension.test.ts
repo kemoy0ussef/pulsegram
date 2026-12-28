@@ -6,6 +6,7 @@ import { inlineButton } from "../../src/bot/buttons.js";
 import type { BotExtension } from "../../src/bot/types.js";
 import { resolveConfig } from "../../src/core/config.js";
 import { createLogger } from "../../src/core/logger.js";
+import { TG_PROMPT_FOOTERS } from "../../src/hub/messages.js";
 import { startHubDaemon } from "../../src/hub/server.js";
 import type { HubDaemon } from "../../src/hub/server.js";
 import {
@@ -528,5 +529,171 @@ describe("Hub bot extension integration", () => {
 
     expect(Date.now() - startClose).toBeLessThan(3000);
     expect(askStatus).toBe("cancelled");
+  });
+
+  it("handles in-process sensitive ctx.ask() without leaking secrets to Telegram, SQLite, or SSE and preserves Cancel button", async () => {
+    const validatedInputs: (string | null)[] = [];
+    const capturedResults: {
+      readonly text: string | null;
+      readonly value: string | null;
+      readonly source: string | null;
+    }[] = [];
+
+    const daemon = await startExtDaemon({
+      commands: [
+        {
+          name: "secret",
+          handler: async (ctx) => {
+            const res = await ctx.ask("Enter API secret:", {
+              sensitive: true,
+              buttons: [{ label: "Cancel", value: "cancel" }],
+              timeoutMs: 5000,
+              validate: (ans) => {
+                validatedInputs.push(ans.text);
+                if (ans.source === "button") {
+                  return true;
+                }
+                return (ans.text ?? "").startsWith("sk-")
+                  ? true
+                  : "Secret must start with sk-.";
+              },
+            });
+            capturedResults.push({
+              text: res.text,
+              value: res.value,
+              source: res.source,
+            });
+            await ctx.reply("Secret flow done");
+          },
+        },
+      ],
+    });
+
+    const sseAbort = new AbortController();
+    const sseChunks: string[] = [];
+    const sseRes = await fetch(`${daemon.hubUrl}/v1/events`, {
+      headers: { authorization: `Bearer ${daemon.hubSecret}` },
+      signal: sseAbort.signal,
+    });
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body?.getReader();
+    const decoder = new TextDecoder();
+    const pumpSse = async (): Promise<void> => {
+      if (reader === undefined) {
+        return;
+      }
+      try {
+        const next = await reader.read();
+        if (next.done) {
+          return;
+        }
+        const chunk: unknown = next.value;
+        if (chunk instanceof Uint8Array) {
+          sseChunks.push(decoder.decode(chunk, { stream: true }));
+        }
+        await pumpSse();
+      } catch {
+        // Expected on abort
+      }
+    };
+    const sseDone = pumpSse();
+
+    try {
+      const badSecret = "bad-secret-value";
+      const realSecret = "sk-inproc-top-secret-123";
+
+      pushText(OWNER_ID, "/secret");
+      await waitFor(() =>
+        sendCalls().some((c) => c.body?.text === "Enter API secret:")
+      );
+
+      pushText(OWNER_ID, badSecret);
+      await waitFor(() =>
+        sendCalls().some((c) => c.body?.text === "Secret must start with sk-.")
+      );
+
+      pushText(OWNER_ID, realSecret);
+      await waitFor(() =>
+        sendCalls().some((c) => c.body?.text === "Secret flow done")
+      );
+      await waitFor(
+        () =>
+          editTextCalls().filter(
+            (c) =>
+              typeof c.body?.text === "string" &&
+              c.body.text.includes(TG_PROMPT_FOOTERS.answeredSensitive)
+          ).length >= 2
+      );
+
+      expect(validatedInputs).toEqual([badSecret, realSecret]);
+      expect(capturedResults[0]).toEqual({
+        text: realSecret,
+        value: realSecret,
+        source: "unreplied",
+      });
+
+      // Both user secret messages were deleted
+      const deleteCalls = mockServer.calls.filter(
+        (c) => c.method === "deleteMessage"
+      );
+      expect(deleteCalls.length).toBeGreaterThanOrEqual(2);
+
+      // Edited prompt messages use masked footer and never echo secrets
+      const editsJson = JSON.stringify(editTextCalls());
+      expect(editsJson).toContain(TG_PROMPT_FOOTERS.answeredSensitive);
+      expect(editsJson).not.toContain(badSecret);
+      expect(editsJson).not.toContain(realSecret);
+
+      // SQLite prompts and messages tables do not contain secrets
+      const promptsJson = JSON.stringify(
+        daemon.repos.listPrompts({ chatId: OWNER_ID })
+      );
+      const messagesJson = JSON.stringify(
+        daemon.repos.listMessages({ chatId: OWNER_ID })
+      );
+      expect(promptsJson).toContain("[redacted]");
+      expect(promptsJson).not.toContain(badSecret);
+      expect(promptsJson).not.toContain(realSecret);
+      expect(messagesJson).not.toContain(badSecret);
+      expect(messagesJson).not.toContain(realSecret);
+
+      // SSE prompt.updated and message.received events do not contain secrets
+      await waitFor(() => sseChunks.join("").includes("prompt.updated"));
+      const ssePayload = sseChunks.join("");
+      expect(ssePayload).not.toContain(badSecret);
+      expect(ssePayload).not.toContain(realSecret);
+
+      // Inline Cancel button still works on sensitive prompt
+      const beforeSecondDone = sendCalls().filter(
+        (c) => c.body?.text === "Secret flow done"
+      ).length;
+      pushText(OWNER_ID, "/secret");
+      await waitFor(
+        () =>
+          daemon.repos.listPrompts({ chatId: OWNER_ID, status: "pending" })
+            .length === 1
+      );
+      const [pending] = daemon.repos.listPrompts({
+        chatId: OWNER_ID,
+        status: "pending",
+      });
+      if (pending === undefined) {
+        throw new Error("Expected pending sensitive prompt");
+      }
+      pushCallback(OWNER_ID, encodeCallbackData(pending.shortId, 0));
+      await waitFor(
+        () =>
+          sendCalls().filter((c) => c.body?.text === "Secret flow done")
+            .length > beforeSecondDone
+      );
+      expect(capturedResults[1]).toEqual({
+        text: "Cancel",
+        value: "cancel",
+        source: "button",
+      });
+    } finally {
+      sseAbort.abort();
+      await sseDone;
+    }
   });
 });
